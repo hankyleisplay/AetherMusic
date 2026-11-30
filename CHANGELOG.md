@@ -2,6 +2,15 @@
 
 All notable changes to **AetherMusic** are documented in this file.
 
+## [2026.11.1] - 2026-11-30
+
+### Native Android APK & Official Release Signing
+- Committed customized native Android project (`src-tauri/gen/android`) targeting Android 16 (API 36) with dark edge-to-edge launch theme and `network_security_config.xml` for the local Rust audio Range proxy.
+- Added native Kotlin `MediaPlaybackService` (Foreground Service `mediaPlayback`) with `MediaSessionCompat`, lock-screen & notification shade media controls (album artwork, progress seek, Previous / Play-Pause / Next), `AudioManager` AudioFocus ducking/pause-resume, headphone disconnect (`ACTION_AUDIO_BECOMING_NOISY`) auto-pause, and battery-aware partial WakeLock/WifiLock.
+- Added `MainActivity` native bridge (`window.AetherAndroidMedia`) with Edge-to-Edge Safe Area CSS inset injection (`--android-safe-top/bottom/left/right`), background WebView autoplay permission, Android hardware/gesture back navigation (minimizing to background while playing), and native `Intent.ACTION_VIEW` external link handling.
+- Upgraded mobile responsive UI (`<= 768px` & `<= 480px`) with dynamic viewport height (`100dvh`), Safe Area padding, 1-tap mobile Settings header button, touch-friendly controls, and clean mobile bottom navigation.
+- Configured Gradle `signingConfigs` (`keystore.properties` + GitHub Actions Secrets) with v1/v2/v3 APK signing, R8 ProGuard keep rules, strict release signing enforcement in `.github/workflows/release.yml` (fail-fast if official keystore secret is missing), and mandatory `zipalign` + `apksigner verify --print-certs` verification.
+
 ## [2026.11.0] - 2026-11-18
 
 ### Version & Release Pipeline

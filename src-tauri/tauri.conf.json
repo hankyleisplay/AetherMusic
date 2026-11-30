@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AetherMusic",
-  "version": "2026.11.0",
+  "version": "2026.11.1",
   "identifier": "com.hankyleisplay.aethermusic",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -29,11 +29,11 @@
     "targets": "all",
     "windows": {
       "wix": {
-        "version": "26.11.0"
+        "version": "26.11.1"
       }
     },
     "android": {
-      "versionCode": 261100
+      "versionCode": 261101
     },
     "icon": [
       "icons/32x32.png",
