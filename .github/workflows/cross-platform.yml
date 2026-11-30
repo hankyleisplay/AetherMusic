@@ -142,17 +142,17 @@ jobs:
           if-no-files-found: warn
 
   build-android:
-    name: Build Android (arm64 APK)
+    name: Build Android (arm64 Signed APK)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java 21
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Install Android NDK and SDK build tools
         shell: bash
@@ -164,7 +164,7 @@ jobs:
             exit 1
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" --install "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          "$SDKMANAGER" --install "ndk;27.0.12077973" "platforms;android-36" "build-tools;36.0.0" "platform-tools"
           echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> "$GITHUB_ENV"
           echo "NDK_HOME=$ANDROID_SDK/ndk/27.0.12077973" >> "$GITHUB_ENV"
@@ -177,10 +177,10 @@ jobs:
           node-version: 20
           cache: npm
 
-      - name: Setup Rust toolchain with Android targets
+      - name: Setup Rust toolchain with Android target
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -190,62 +190,99 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Initialize Tauri Android project if missing
-        run: |
-          if [ ! -d "src-tauri/gen/android" ]; then
-            npx tauri android init --ci
-          fi
-          if [ -f "src-tauri/gen/android/app/build.gradle.kts" ]; then
-            sed -i 's/manifestPlaceholders\["usesCleartextTraffic"\] = "false"/manifestPlaceholders["usesCleartextTraffic"] = "true"/g' src-tauri/gen/android/app/build.gradle.kts
-          fi
-
-      - name: Build Android APK (aarch64)
-        run: npx tauri android build --apk --target aarch64 --ci
-
-      - name: Sign Android APK
+      - name: Prepare Android signing keystore
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          KEYSTORE="$RUNNER_TEMP/aethermusic-release.keystore"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Using official ANDROID_KEYSTORE_BASE64 from GitHub Actions Secrets..."
+            echo "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE"
+            chmod 600 "$KEYSTORE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+            echo "USING_OFFICIAL_KEY=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No ANDROID_KEYSTORE_BASE64 secret available (e.g. fork PR); generating ephemeral CI check keystore."
+            keytool -genkeypair -noprompt -keystore "$KEYSTORE" -alias aethermusic \
+              -keyalg RSA -keysize 2048 -validity 365 \
+              -storepass aethermusic -keypass aethermusic \
+              -dname "CN=AetherMusic-CI,O=hankyleisplay,C=TW"
+            chmod 600 "$KEYSTORE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+            echo "USING_OFFICIAL_KEY=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build & sign Android Release APK (aarch64)
+        env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name '*-unsigned.apk' -type f | head -n 1)"
-          if [ -z "$UNSIGNED_APK" ]; then
-            echo "No unsigned APK found"
-            exit 1
-          fi
-          OUT_DIR="$(dirname "$UNSIGNED_APK")"
-          KEYSTORE="$RUNNER_TEMP/aethermusic-release.keystore"
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "Using ANDROID_KEYSTORE_BASE64 from GitHub Actions Secrets..."
-            echo "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE"
-            KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-aethermusic2026}"
-            KEY_ALIAS="${ANDROID_KEY_ALIAS:-aethermusic}"
-            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+          if [ "$USING_OFFICIAL_KEY" = "true" ]; then
+            export ANDROID_KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD:-aethermusic2026}"
+            export ANDROID_KEY_ALIAS="${ANDROID_KEY_ALIAS:-aethermusic}"
+            export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
           else
-            echo "No ANDROID_KEYSTORE_BASE64 secret found; generating fallback keystore..."
-            KS_PASS="aethermusic"
-            KEY_ALIAS="aethermusic"
-            KEY_PASS="aethermusic"
-            keytool -genkeypair -v -keystore "$KEYSTORE" -alias "$KEY_ALIAS" \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$KS_PASS" -keypass "$KEY_PASS" \
-              -dname "CN=AetherMusic,O=hankyleisplay,C=TW"
+            export ANDROID_KEYSTORE_PASSWORD="aethermusic"
+            export ANDROID_KEY_ALIAS="aethermusic"
+            export ANDROID_KEY_PASSWORD="aethermusic"
           fi
-          "$ANDROID_HOME/build-tools/34.0.0/zipalign" -v -p 4 "$UNSIGNED_APK" "$RUNNER_TEMP/aligned.apk"
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign \
-            --ks "$KEYSTORE" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass "pass:$KS_PASS" \
-            --key-pass "pass:$KEY_PASS" \
-            --out "$OUT_DIR/AetherMusic-arm64-signed.apk" \
-            "$RUNNER_TEMP/aligned.apk"
-          rm -f "$UNSIGNED_APK"
+          npx tauri android build --apk --target aarch64 --ci
+
+      - name: Verify Android APK signature (v1/v2/v3)
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          SIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          if [ -z "$SIGNED_APK" ]; then
+            UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-unsigned.apk' | head -n 1)"
+            if [ -z "$UNSIGNED_APK" ]; then
+              echo "::error::No release APK found"
+              exit 1
+            fi
+            OUT_DIR="$(dirname "$UNSIGNED_APK")"
+            if [ "$USING_OFFICIAL_KEY" = "true" ]; then
+              KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-aethermusic2026}"
+              KEY_ALIAS="${ANDROID_KEY_ALIAS:-aethermusic}"
+              KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+            else
+              KS_PASS="aethermusic"
+              KEY_ALIAS="aethermusic"
+              KEY_PASS="aethermusic"
+            fi
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -v -p 4 "$UNSIGNED_APK" "$RUNNER_TEMP/aligned.apk"
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --ks "$ANDROID_KEYSTORE_PATH" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KS_PASS" \
+              --key-pass "pass:$KEY_PASS" \
+              --out "$OUT_DIR/AetherMusic-arm64-signed.apk" \
+              "$RUNNER_TEMP/aligned.apk"
+            rm -f "$UNSIGNED_APK"
+          else
+            OUT_DIR="$(dirname "$SIGNED_APK")"
+            cp -f "$SIGNED_APK" "$OUT_DIR/AetherMusic-arm64-signed.apk"
+            rm -f "$SIGNED_APK"
+          fi
+          FINAL_APK="$OUT_DIR/AetherMusic-arm64-signed.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -v 4 "$FINAL_APK" | tail -n 5
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$FINAL_APK"
+
+      - name: Cleanup keystore from runner temp
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/aethermusic-release.keystore" "$RUNNER_TEMP/aligned.apk"
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: aethermusic-android-arm64
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*-signed.apk
-          if-no-files-found: warn
+          path: src-tauri/gen/android/app/build/outputs/apk/**/AetherMusic-arm64-signed.apk
+          if-no-files-found: error
