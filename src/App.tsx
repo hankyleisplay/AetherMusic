@@ -121,6 +121,13 @@ import type {
   UpdateStatus,
   VisualizerStyle,
 } from "./types";
+import {
+  openAndroidExternalUrl,
+  registerAndroidBackHandler,
+  registerAndroidMediaActionHandler,
+  stopAndroidMediaNotification,
+  syncAndroidMediaNotification,
+} from "./utils/androidBridge";
 import { buildFallbackCoverSvgDataUrl } from "./utils/artworkFallback";
 import { extractAlbumAccentRgb } from "./utils/colorExtract";
 
@@ -286,6 +293,10 @@ export default function App() {
 
   const [volume, setVolume] = useState<number>(initialSettings.volume);
   const [muted, setMuted] = useState(false);
+  const volumeRef = useRef(volume);
+  const mutedRef = useRef(muted);
+  volumeRef.current = volume;
+  mutedRef.current = muted;
   const [autoRadio, setAutoRadio] = useState<boolean>(initialSettings.autoRadio);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>(initialSettings.repeatMode);
   const [shuffle, setShuffle] = useState<boolean>(initialSettings.shuffle);
@@ -813,6 +824,9 @@ export default function App() {
 
   const handleOpenExternalUrl = useCallback(
     async (url: string) => {
+      if (openAndroidExternalUrl(url)) {
+        return;
+      }
       try {
         await openExternalUrl(url);
       } catch {
@@ -1174,6 +1188,16 @@ export default function App() {
         positionSecs: safePos,
         isPlaying: playing,
       }).catch(() => {});
+
+      syncAndroidMediaNotification({
+        title: track.title,
+        artist: track.artist,
+        album: track.album || "AetherMusic",
+        coverUrl: track.thumbnailUrl || null,
+        durationSecs: resolvedDur,
+        positionSecs: safePos,
+        isPlaying: playing,
+      });
 
       try {
         if ("mediaSession" in navigator) {
@@ -2408,11 +2432,51 @@ export default function App() {
       }
     })();
 
+    const unregisterAndroidMedia = registerAndroidMediaActionHandler((action, value) => {
+      const audio = getActiveAudio();
+      if (action === "play") {
+        if (!audio || audio.paused) void togglePlayPauseRef.current();
+      } else if (action === "pause") {
+        if (audio && !audio.paused) void togglePlayPauseRef.current();
+      } else if (action === "stop") {
+        if (audio && !audio.paused) void togglePlayPauseRef.current();
+        stopAndroidMediaNotification();
+      } else if (action === "toggle") {
+        void togglePlayPauseRef.current();
+      } else if (action === "next") {
+        void handleNextRef.current(djEnabledRef.current || crossfadeSecRef.current > 0);
+      } else if (action === "prev") {
+        handlePrevRef.current();
+      } else if (action === "seek" && typeof value === "number" && Number.isFinite(value)) {
+        seekToRef.current(value);
+      } else if (action === "duck") {
+        if (audio) audio.volume = Math.max(0.15, volumeRef.current * 0.28);
+      } else if (action === "unduck") {
+        if (audio) audio.volume = mutedRef.current ? 0 : volumeRef.current;
+      }
+    });
+
     return () => {
       cancelled = true;
+      unregisterAndroidMedia();
       for (const unlisten of unlisteners) unlisten();
     };
   }, [getActiveAudio]);
+
+  // Android hardware/gesture back button navigation
+  useEffect(() => {
+    return registerAndroidBackHandler(() => {
+      if (sleepMenuOpen) {
+        setSleepMenuOpen(false);
+        return true;
+      }
+      if (navTab !== "home") {
+        setNavTab("home");
+        return true;
+      }
+      return false;
+    });
+  }, [navTab, sleepMenuOpen]);
 
   // Compute active lyric line index
   const activeLyricIndex = useMemo(() => {
@@ -2883,7 +2947,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    className={`icon-pill-btn ${glassMode === "acrylic" ? "active" : ""}`}
+                    className={`icon-pill-btn desktop-only ${glassMode === "acrylic" ? "active" : ""}`}
                     onClick={() => setGlassMode((m) => (m === "acrylic" ? "lite" : "acrylic"))}
                     title="切換質感深色霧面 / 純淨極簡深黑"
                   >
@@ -2891,7 +2955,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    className="icon-pill-btn"
+                    className="icon-pill-btn desktop-only"
                     onClick={() => void toggleMiniMode()}
                     title="切換精簡迷你播放器模式 (Ctrl+Alt+M)"
                   >
@@ -2899,11 +2963,20 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    className="icon-pill-btn"
+                    className="icon-pill-btn desktop-only"
                     onClick={() => setSidePanelOpen((v) => !v)}
                     title={sidePanelOpen ? "收合右側面板" : "展開右側面板"}
                   >
                     {sidePanelOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+                  </button>
+                  <button
+                    type="button"
+                    className={`icon-pill-btn mobile-only ${navTab === "settings" ? "active" : ""}`}
+                    onClick={() => setNavTab(navTab === "settings" ? "home" : "settings")}
+                    title="設定與更新"
+                    aria-label="設定與更新"
+                  >
+                    <Settings size={15} />
                   </button>
                 </div>
               </header>
@@ -5316,7 +5389,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className={`ctrl-btn ${navTab === "dj" ? "active" : ""}`}
+                className={`ctrl-btn desktop-only ${navTab === "dj" ? "active" : ""}`}
                 title="AI DJ Mix 混音台"
                 onClick={() => setNavTab(navTab === "dj" ? "home" : "dj")}
               >
@@ -5324,7 +5397,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className={`ctrl-btn ${navTab === "lyrics" ? "active" : ""}`}
+                className={`ctrl-btn desktop-only ${navTab === "lyrics" ? "active" : ""}`}
                 title="動態歌詞視圖"
                 onClick={() => setNavTab(navTab === "lyrics" ? "home" : "lyrics")}
               >
@@ -5332,7 +5405,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className={`ctrl-btn ${sidePanelOpen && sideTab === "queue" ? "active" : ""}`}
+                className={`ctrl-btn desktop-only ${sidePanelOpen && sideTab === "queue" ? "active" : ""}`}
                 title="播放佇列面板"
                 onClick={() => {
                   if (!sidePanelOpen) {
@@ -5418,8 +5491,8 @@ export default function App() {
             </button>
             <button
               type="button"
-              className={`mobile-nav-btn ${navTab === "library" || navTab === "settings" ? "active" : ""}`}
-              onClick={() => setNavTab(navTab === "library" ? "settings" : "library")}
+              className={`mobile-nav-btn ${navTab === "library" ? "active" : ""}`}
+              onClick={() => setNavTab("library")}
             >
               <Library size={18} />
               <span>媒體庫</span>
