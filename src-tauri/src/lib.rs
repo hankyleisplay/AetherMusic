@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod integrations;
 pub mod models;
 pub mod proxy;
 pub mod smtc;
@@ -58,8 +59,15 @@ async fn get_stream_url(
     state: State<'_, AppState>,
     video_id: String,
     quality: Option<String>,
+    force_refresh: Option<bool>,
 ) -> Result<StreamInfo, String> {
-    ytdlp::build_stream_info(&state, &video_id, quality.as_deref()).await
+    ytdlp::build_stream_info(
+        &state,
+        &video_id,
+        quality.as_deref(),
+        force_refresh.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -145,6 +153,63 @@ async fn set_mini_player_mode(app: tauri::AppHandle, mini: bool) -> Result<(), S
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let _ = (app, mini);
+    Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopLyricsPayload {
+    title: String,
+    artist: String,
+    line: String,
+    next_line: String,
+    is_playing: bool,
+}
+
+#[tauri::command]
+async fn toggle_desktop_lyrics(app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(existing) = app.get_webview_window("lyrics-overlay") {
+            let _ = existing.close();
+            return Ok(false);
+        }
+        tauri::WebviewWindowBuilder::new(
+            &app,
+            "lyrics-overlay",
+            tauri::WebviewUrl::App("index.html?overlay=lyrics".into()),
+        )
+        .title("AetherMusic 桌面歌詞")
+        .decorations(false)
+        .always_on_top(true)
+        .resizable(true)
+        .inner_size(640.0, 112.0)
+        .min_inner_size(360.0, 82.0)
+        .skip_taskbar(true)
+        .build()
+        .map_err(|e| format!("開啟桌面歌詞視窗失敗: {e}"))?;
+        Ok(true)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn sync_desktop_lyrics(
+    app: tauri::AppHandle,
+    payload: DesktopLyricsPayload,
+) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if app.get_webview_window("lyrics-overlay").is_some() {
+            let _ = app.emit_to("lyrics-overlay", "desktop-lyrics-update", payload);
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = (app, payload);
     Ok(())
 }
 
@@ -414,7 +479,7 @@ pub fn run() {
                 let menu = Menu::with_items(app, &[&toggle_i, &next_i, &show_i, &sep, &quit_i])?;
 
                 let mut tray_builder = TrayIconBuilder::with_id("aether-tray")
-                    .tooltip("AetherMusic · 雲端無損音樂播放器")
+                    .tooltip("AetherMusic · 跨平台音樂播放器")
                     .menu(&menu)
                     .show_menu_on_left_click(false)
                     .on_menu_event(|app, event| match event.id.as_ref() {
@@ -571,6 +636,8 @@ pub fn run() {
             import_youtube_playlist_cmd,
             scan_local_music_cmd,
             set_mini_player_mode,
+            toggle_desktop_lyrics,
+            sync_desktop_lyrics,
             get_engine_status,
             check_for_updates,
             run_core_update,
@@ -592,6 +659,11 @@ pub fn run() {
             storage::record_listening_stat_db,
             storage::save_search_history_db,
             storage::export_playlist_file,
+            integrations::lastfm_authenticate,
+            integrations::lastfm_now_playing,
+            integrations::lastfm_scrobble,
+            integrations::discord_update_presence,
+            integrations::discord_clear_presence,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AetherMusic tauri application");
@@ -671,18 +743,18 @@ mod tests {
             "lyrics should be found"
         );
 
-        let stream = ytdlp::build_stream_info(&state, &first.video_id, Some("lossless"))
+        let stream = ytdlp::build_stream_info(&state, &first.video_id, Some("lossless"), false)
             .await
             .expect("yt-dlp stream extraction");
         assert!(stream.proxy_url.starts_with(&format!("http://127.0.0.1:{port}/stream/")));
         assert!(!stream.sample_rate.is_empty());
 
-        // Verify pure-Rust InnerTube VISIONOS fallback (used on Android & Linux/Windows fallback)
+        // Verify pure-Rust InnerTube fallback (used on Android & Linux/Windows fallback)
         let it_stream = ytdlp::extract_stream_innertube(&state, &first.video_id, "lossless")
             .await
             .expect("pure-Rust innertube stream extraction");
         assert!(!it_stream.direct_url.is_empty());
-        assert_eq!(it_stream.engine_used, "rust-innertube");
+        assert!(it_stream.engine_used.starts_with("rust-innertube"));
 
         // Verify updater check works
         let upd = updater::check_updates(&state)
@@ -739,10 +811,14 @@ mod tests {
             acodec: "mp4a.40.2".to_string(),
             abr: "256 kbps".to_string(),
             sample_rate: "48 kHz".to_string(),
-            bit_depth: "24-bit Float DSP".to_string(),
-            quality_label: "Hi-Res".to_string(),
+            bit_depth: "AAC 有損串流".to_string(),
+            quality_label: "AAC 高音質".to_string(),
             engine_used: "rust-innertube".to_string(),
             fetched_at: std::time::Instant::now(),
+            request_user_agent: None,
+            close_connection: false,
+            client_name: "visionos_0_1".to_string(),
+            loudness_db: None,
         };
 
         // Store 2 tracks (2000 bytes + 2000 bytes)
@@ -859,6 +935,9 @@ mod tests {
             thumbnail_url: "https://i.ytimg.com/vi/abc123XYZ/hqdefault.jpg".to_string(),
             is_auto_recommended: false,
             local_file_path: None,
+            replay_gain_db: None,
+            track_number: None,
+            year: None,
         };
 
         let favs = storage::toggle_favorite_in_dir(&tmp_dir, track.clone()).expect("add fav");
@@ -913,12 +992,123 @@ mod tests {
         bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
         std::fs::write(&mp3_path, &bytes).expect("write test mp3");
 
-        let (title, artist, album, cover) = cache::parse_local_audio_metadata(&mp3_path);
-        assert_eq!(title.as_deref(), Some("稻香"));
-        assert_eq!(artist.as_deref(), Some("周杰倫"));
-        assert_eq!(album.as_deref(), Some("魔杰座"));
-        assert!(cover.as_deref().unwrap_or("").starts_with("data:image/jpeg;base64,"));
+        let meta = cache::parse_local_audio_metadata(&mp3_path);
+        assert_eq!(meta.title.as_deref(), Some("稻香"));
+        assert_eq!(meta.artist.as_deref(), Some("周杰倫"));
+        assert_eq!(meta.album.as_deref(), Some("魔杰座"));
+        assert!(meta.cover.as_deref().unwrap_or("").starts_with("data:image/jpeg;base64,"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_quality_metadata_honest_lossy_labeling() {
+        let (bd_opus, lbl_opus) = ytdlp::build_quality_metadata("lossless", "opus", "48 kHz");
+        assert!(!bd_opus.contains("無壓縮") && !lbl_opus.contains("無壓縮") && !lbl_opus.contains("無損"));
+        assert!(bd_opus.contains("Opus") || lbl_opus.contains("Opus"));
+
+        let (bd_aac, lbl_aac) = ytdlp::build_quality_metadata("high", "mp4a.40.2", "44.1 kHz");
+        assert!(!bd_aac.contains("無壓縮") && !lbl_aac.contains("無壓縮") && !lbl_aac.contains("無損"));
+        assert!(bd_aac.contains("AAC") || lbl_aac.contains("AAC"));
+    }
+
+    #[test]
+    fn test_legacy_user_store_ignores_removed_dj_fields() {
+        let legacy_json = r#"{
+            "favorites": [],
+            "history": [],
+            "lastQueue": [],
+            "lastIndex": -1,
+            "lastPositionSec": 0.0,
+            "settings": {
+                "volume": 0.75,
+                "autoRadio": true,
+                "repeatMode": "off",
+                "shuffle": false,
+                "audioQuality": "lossless",
+                "glassMode": "acrylic",
+                "crossfadeSec": 4,
+                "eq": { "low": 0.0, "mid": 0.0, "high": 0.0, "preset": "flat" },
+                "djVoiceEnabled": true,
+                "djVibe": "late-night"
+            }
+        }"#;
+        let parsed: models::UserStore = serde_json::from_str(legacy_json).expect("legacy store parses");
+        assert!((parsed.settings.volume - 0.75).abs() < 1e-6);
+        assert_eq!(parsed.settings.replay_gain_mode, "off");
+        assert_eq!(parsed.settings.player_bar_mode, "lyrics");
+        assert!(!parsed.settings.eq.parametric.enabled);
+    }
+
+    #[test]
+    fn test_flac_metadata_replaygain_track_year_and_folder_cover() {
+        let tmp_dir = std::env::temp_dir().join(format!("aethermusic_test_flac_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        // Build minimal valid FLAC with VORBIS_COMMENT (block type 4, is_last = true -> 0x84)
+        let vendor = b"AetherTest";
+        let comments = [
+            "TITLE=夜曲",
+            "ARTIST=周杰倫",
+            "ALBUM=十一月的蕭邦",
+            "TRACKNUMBER=01/12",
+            "DATE=2005-11-01",
+            "REPLAYGAIN_TRACK_GAIN=-7.35 dB",
+        ];
+        let mut vc = Vec::new();
+        vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        vc.extend_from_slice(vendor);
+        vc.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+        for c in &comments {
+            vc.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            vc.extend_from_slice(c.as_bytes());
+        }
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        flac.push(0x84);
+        let len = vc.len() as u32;
+        flac.push(((len >> 16) & 0xFF) as u8);
+        flac.push(((len >> 8) & 0xFF) as u8);
+        flac.push((len & 0xFF) as u8);
+        flac.extend_from_slice(&vc);
+
+        let flac_path = tmp_dir.join("01_nocturne.flac");
+        std::fs::write(&flac_path, &flac).expect("write flac");
+
+        // Write folder cover fallback
+        let fake_png = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+        std::fs::write(tmp_dir.join("cover.png"), &fake_png).expect("write cover.png");
+
+        let meta = cache::parse_local_audio_metadata(&flac_path);
+        assert_eq!(meta.title.as_deref(), Some("夜曲"));
+        assert_eq!(meta.artist.as_deref(), Some("周杰倫"));
+        assert_eq!(meta.album.as_deref(), Some("十一月的蕭邦"));
+        assert_eq!(meta.track_number, Some(1));
+        assert_eq!(meta.year.as_deref(), Some("2005"));
+        assert_eq!(meta.replay_gain_db, Some(-7.35));
+
+        let folder_cover = cache::find_folder_cover(&tmp_dir);
+        assert!(folder_cover.as_deref().unwrap_or("").starts_with("data:image/png;base64,"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_md5_rfc1321_vectors_and_lastfm_sig() {
+        assert_eq!(integrations::md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(integrations::md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            integrations::md5_hex(b"message digest"),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+        // Verify sorting & format exclusion
+        let sig1 = integrations::build_lastfm_signature(
+            &[("b", "2"), ("format", "json"), ("a", "1")],
+            "sec",
+        );
+        let sig2 = integrations::build_lastfm_signature(&[("a", "1"), ("b", "2")], "sec");
+        assert_eq!(sig1, sig2);
+        assert_eq!(sig1, integrations::md5_hex(b"a1b2sec"));
     }
 }

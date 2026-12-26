@@ -1,3 +1,8 @@
+import type { ParametricEqBand, ParametricEqSettings } from "./utils/autoEq";
+import type { ReplayGainMode } from "./utils/replayGain";
+
+export type { ParametricEqBand, ParametricEqSettings, ReplayGainMode };
+
 export interface Track {
   videoId: string;
   title: string;
@@ -10,6 +15,9 @@ export interface Track {
   localFileUrl?: string;
   localFilePath?: string | null;
   isLosslessLocal?: boolean;
+  replayGainDb?: number | null;
+  trackNumber?: number | null;
+  year?: string | null;
 }
 
 export interface SongMetadata {
@@ -85,6 +93,7 @@ export interface StreamInfo {
   bitDepth: string;
   qualityLabel: string;
   engineUsed: string;
+  loudnessDb?: number | null;
 }
 
 export interface HomeSection {
@@ -141,7 +150,21 @@ export interface CacheStats {
   maxBytes: number;
 }
 
+export interface DesktopLyricsPayload {
+  title: string;
+  artist: string;
+  line: string;
+  nextLine: string;
+  isPlaying: boolean;
+}
+
+export interface LastFmAuthResult {
+  sessionKey: string;
+  username: string;
+}
+
 export type VisualizerStyle = "bars" | "wave" | "aurora";
+export type PlayerBarMode = "lyrics" | "spectrum" | "off";
 
 export interface PersistedSettings {
   volume: number;
@@ -151,12 +174,20 @@ export interface PersistedSettings {
   audioQuality: AudioQuality;
   glassMode: GlassMode;
   crossfadeSec: number;
-  djVoiceEnabled: boolean;
-  djVibe: DjVibeId;
   eq: EqSettings;
   closeToTray: boolean;
   loudnessNorm?: boolean;
   visualizerStyle?: VisualizerStyle;
+  replayGainMode?: ReplayGainMode;
+  replayGainPreampDb?: number;
+  playerBarMode?: PlayerBarMode;
+  discordRpcEnabled?: boolean;
+  discordClientId?: string;
+  lastfmEnabled?: boolean;
+  lastfmApiKey?: string;
+  lastfmApiSecret?: string;
+  lastfmSessionKey?: string;
+  lastfmUsername?: string;
 }
 
 export interface UserStore {
@@ -177,19 +208,18 @@ export interface UserStore {
 export type NavTab =
   | "home"
   | "search"
-  | "dj"
+  | "eq"
   | "lyrics"
   | "queue"
   | "library"
   | "settings"
   | "entity";
-export type SidePanelTab = "queue" | "lyrics" | "info";
+export type SidePanelTab = "queue" | "info";
 export type RepeatMode = "off" | "all" | "one";
 export type SearchFilter = "songs" | "artists" | "albums" | "playlists" | "videos" | "all";
 export type LyricsSourcePreference = "auto" | "lrclib" | "ytmapi" | "ytdlp";
 export type AudioQuality = "lossless" | "high" | "standard";
 export type GlassMode = "acrylic" | "lite";
-export type DjVibeId = "club" | "chill" | "mandopop" | "anime" | "focus";
 export type EqPreset =
   | "flat"
   | "bass"
@@ -208,4 +238,5 @@ export interface EqSettings {
   preset: EqPreset;
   bands?: number[];
   customBands?: number[];
+  parametric?: ParametricEqSettings;
 }

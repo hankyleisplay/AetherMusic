@@ -221,19 +221,10 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // Spawn non-blocking background auto-cache so subsequent plays hit local disk cache
-    {
-        let bg_state = state.clone();
-        let bg_vid = video_id.to_string();
-        let bg_quality = quality.to_string();
-        tokio::spawn(async move {
-            let _ = cache::cache_audio_stream(&bg_state, &bg_vid, &bg_quality).await;
-        });
-    }
-
     let mut cached = match ytdlp::extract_stream_network(&state, video_id, quality).await {
         Ok(c) => c,
         Err(err) => {
+            eprintln!("[AudioProxy] extract failed video={video_id}: {err}");
             let _ = write_simple_response(
                 &mut socket,
                 "502 Bad Gateway",
@@ -245,13 +236,61 @@ async fn handle_connection(
         }
     };
 
-    let mut upstream_resp = send_upstream(&client, &method, &cached.direct_url, range_header.as_deref()).await;
-    if let Ok(ref resp) = upstream_resp {
-        if resp.status().as_u16() == 403 || resp.status().as_u16() == 410 {
-            ytdlp::invalidate_stream_cache(&state, video_id).await;
-            if let Ok(fresh) = ytdlp::extract_stream_network(&state, video_id, quality).await {
+    let mut excluded_clients: Vec<String> = Vec::new();
+    let mut upstream_resp = send_upstream(
+        &client,
+        &method,
+        &cached.direct_url,
+        range_header.as_deref(),
+        cached.request_user_agent.as_deref(),
+        cached.close_connection,
+    )
+    .await;
+
+    for attempt in 0..2 {
+        let should_retry = match &upstream_resp {
+            Ok(resp) => matches!(resp.status().as_u16(), 403 | 410),
+            Err(_) => true,
+        };
+        if !should_retry {
+            break;
+        }
+        let reason = match &upstream_resp {
+            Ok(resp) => format!("HTTP {}", resp.status().as_u16()),
+            Err(e) => e.clone(),
+        };
+        eprintln!(
+            "[AudioProxy] video={video_id} client={} failed ({reason}), fallback retry #{}",
+            cached.client_name,
+            attempt + 1
+        );
+        if !cached.client_name.is_empty() && !excluded_clients.contains(&cached.client_name) {
+            excluded_clients.push(cached.client_name.clone());
+        }
+        match ytdlp::extract_stream_network_excluding(
+            &state,
+            video_id,
+            quality,
+            &excluded_clients,
+            true,
+        )
+        .await
+        {
+            Ok(fresh) => {
                 cached = fresh;
-                upstream_resp = send_upstream(&client, &method, &cached.direct_url, range_header.as_deref()).await;
+                upstream_resp = send_upstream(
+                    &client,
+                    &method,
+                    &cached.direct_url,
+                    range_header.as_deref(),
+                    cached.request_user_agent.as_deref(),
+                    cached.close_connection,
+                )
+                .await;
+            }
+            Err(err) => {
+                eprintln!("[AudioProxy] video={video_id} fallback extract failed: {err}");
+                break;
             }
         }
     }
@@ -259,6 +298,7 @@ async fn handle_connection(
     let resp = match upstream_resp {
         Ok(r) => r,
         Err(err) => {
+            eprintln!("[AudioProxy] upstream error video={video_id}: {err}");
             let _ = write_simple_response(
                 &mut socket,
                 "502 Bad Gateway",
@@ -276,7 +316,8 @@ async fn handle_connection(
         200 => "200 OK",
         416 => "416 Range Not Satisfiable",
         code => {
-            let msg = format!("Upstream HTTP {code}");
+            let msg = format!("Upstream HTTP {code} (client={})", cached.client_name);
+            eprintln!("[AudioProxy] video={video_id} {msg}");
             let _ = write_simple_response(&mut socket, "502 Bad Gateway", "text/plain", msg.as_bytes()).await;
             return Ok(());
         }
@@ -345,12 +386,25 @@ async fn send_upstream(
     method: &str,
     url: &str,
     range: Option<&str>,
+    user_agent: Option<&str>,
+    close_connection: bool,
 ) -> Result<reqwest::Response, String> {
-    let mut req = if method == "HEAD" {
-        client.head(url)
+    let active_client = if close_connection {
+        ytdlp::build_http_client_for_stream(true, 45)
     } else {
-        client.get(url)
+        client.clone()
     };
+    let mut req = if method == "HEAD" {
+        active_client.head(url)
+    } else {
+        active_client.get(url)
+    };
+    if let Some(ua) = user_agent {
+        req = req.header(reqwest::header::USER_AGENT, ua);
+    }
+    if close_connection {
+        req = req.header(reqwest::header::CONNECTION, "close");
+    }
     if let Some(r) = range {
         req = req.header(reqwest::header::RANGE, r);
     }

@@ -10,6 +10,7 @@ export interface AndroidMediaBridge {
   ) => void;
   stopMedia: () => void;
   openExternalUrl?: (url: string) => boolean;
+  logDiagnostic?: (level: string, message: string) => void;
 }
 
 declare global {
@@ -22,6 +23,17 @@ declare global {
 
 export function isAndroidNative(): boolean {
   return typeof window !== "undefined" && Boolean(window.AetherAndroidMedia);
+}
+
+export function logAndroidDiagnostic(
+  level: "debug" | "info" | "warn" | "error",
+  message: string
+): void {
+  try {
+    window.AetherAndroidMedia?.logDiagnostic?.(level, message);
+  } catch {
+    // ignore bridge logging errors
+  }
 }
 
 let lastSentKey = "";

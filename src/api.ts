@@ -3,10 +3,12 @@ import type {
   AudioQuality,
   CacheStats,
   CustomPlaylist,
+  DesktopLyricsPayload,
   DownloadResult,
   EngineStatus,
   EntityDetail,
   HomeSection,
+  LastFmAuthResult,
   ListeningStats,
   LyricsResponse,
   LyricsSourcePreference,
@@ -47,6 +49,14 @@ export async function setMiniPlayerMode(mini: boolean): Promise<void> {
   return invoke<void>("set_mini_player_mode", { mini });
 }
 
+export async function toggleDesktopLyrics(): Promise<boolean> {
+  return invoke<boolean>("toggle_desktop_lyrics");
+}
+
+export async function syncDesktopLyrics(payload: DesktopLyricsPayload): Promise<void> {
+  return invoke<void>("sync_desktop_lyrics", { payload });
+}
+
 export async function getSongDetail(videoId: string): Promise<SongMetadata> {
   return invoke<SongMetadata>("get_song_detail", { videoId });
 }
@@ -69,9 +79,10 @@ export async function getLyrics(
 
 export async function getStreamUrl(
   videoId: string,
-  quality: AudioQuality = "lossless"
+  quality: AudioQuality = "lossless",
+  forceRefresh = false
 ): Promise<StreamInfo> {
-  return invoke<StreamInfo>("get_stream_url", { videoId, quality });
+  return invoke<StreamInfo>("get_stream_url", { videoId, quality, forceRefresh });
 }
 
 export async function prefetchStream(
@@ -201,4 +212,53 @@ export async function exportPlaylistFile(
   format: "json" | "m3u"
 ): Promise<string> {
   return invoke<string>("export_playlist_file", { playlist, format });
+}
+
+export async function lastfmAuthenticate(params: {
+  apiKey: string;
+  apiSecret: string;
+  username: string;
+  password: string;
+}): Promise<LastFmAuthResult> {
+  return invoke<LastFmAuthResult>("lastfm_authenticate", params);
+}
+
+export async function lastfmNowPlaying(params: {
+  apiKey: string;
+  apiSecret: string;
+  sessionKey: string;
+  artist: string;
+  track: string;
+  album?: string | null;
+  duration?: number | null;
+}): Promise<void> {
+  return invoke<void>("lastfm_now_playing", params);
+}
+
+export async function lastfmScrobble(params: {
+  apiKey: string;
+  apiSecret: string;
+  sessionKey: string;
+  artist: string;
+  track: string;
+  album?: string | null;
+  timestamp: number;
+}): Promise<void> {
+  return invoke<void>("lastfm_scrobble", params);
+}
+
+export async function discordUpdatePresence(params: {
+  clientId: string;
+  title: string;
+  artist: string;
+  album?: string | null;
+  isPlaying: boolean;
+  positionSec: number;
+  durationSec: number;
+}): Promise<boolean> {
+  return invoke<boolean>("discord_update_presence", params);
+}
+
+export async function discordClearPresence(clientId: string): Promise<boolean> {
+  return invoke<boolean>("discord_clear_presence", { clientId });
 }

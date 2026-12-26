@@ -55,8 +55,8 @@ android {
         applicationId = "com.hankyleisplay.aethermusic"
         minSdk = 24
         targetSdk = 36
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "261101").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "2026.11.1")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "261200").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "2026.12.0")
     }
     signingConfigs {
         if (hasReleaseSigning) {

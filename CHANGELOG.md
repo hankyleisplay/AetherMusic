@@ -2,6 +2,24 @@
 
 All notable changes to **AetherMusic** are documented in this file.
 
+## [2026.12.0] - 2026-12-26
+
+### 修復問題
+- **Android 串流與背景播放修復**：新增 5 組純 Rust InnerTube 用戶端備援、獨立非連線池 `Connection: close` HTTP 請求與串流 URL 探測；移除 Range Proxy 重複背景下載並改進 403/410 排除重試；修正 Android `MainActivity.onPause()` 凍結 WebView 與 `AudioContext` 掛起靜音問題，新增 `adb logcat -s AetherMusic` 診斷輸出。
+- **睡眠定時器修復**：改採 `Date.now()` 目標時間戳與 `stoppedBySleep` 鎖定狀態，徹底阻擋背景漂移與到期後任何自動接力（下一首、Crossfade、Gapless、自動推薦、單曲循環），並補上單元測試。
+
+### 新增功能
+- **AutoEq 匯入與參數 EQ**：支援 Equalizer APO / AutoEq `.txt` 匯入匯出、最多 16 組濾波器（`PK/LSC/HSC/LP/HP`）與內建目標曲線。
+- **本機音樂庫專輯牆**：掃描深度提高至 6 層 / 2000 首，支援曲目編號、年份、ReplayGain、MP4 封面與資料夾封面，新增專輯牆／全部曲目／藝人檢視。
+- **ReplayGain 音量正規化**：整合本機標籤與 YouTube `loudnessDb` 響度資訊與防削波保護。
+- **桌面懸浮歌詞、Discord Rich Presence、Last.fm Scrobble 與 JSON/M3U 歌單匯入**。
+- **原生音訊引擎架構評估報告**：新增 `docs/native-audio-engine-assessment.md`。
+
+### 移除與變更
+- **完整移除 AI DJ Mix**（語音串場、Mood Vibes、Bass-Swap 轉場與相關 UI／設定），保留獨立的 Crossfade（0–12 秒）與 Gapless 無縫預載。
+- **UI 減法與誠實標示**：設定頁分組摺疊、修正 Pure Direct 說法為「DSP 直通（繞過動態壓縮／限幅器）」、移除多餘徽章、移除右側重複歌詞分頁、底部播放列可顯示即時單句歌詞或迷你頻譜、提升次要文字對比度；明寫主力平台（Windows / Linux / Android）、macOS 社群實驗版與 iOS 不支援。
+- **CI 與簽章硬化**：Android Release 嚴格檢查全部 4 個簽章 Secrets 並攔截 debug／CI 憑證；發布流程驗證繁體中文 Release notes 完整性。
+
 ## [2026.11.1] - 2026-11-30
 
 ### Native Android APK & Official Release Signing

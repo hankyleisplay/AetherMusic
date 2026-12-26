@@ -263,6 +263,9 @@ fn parse_responsive_list_item(item: &Value, is_auto: bool) -> Option<Track> {
         thumbnail_url,
         is_auto_recommended: is_auto,
         local_file_path: None,
+        replay_gain_db: None,
+        track_number: None,
+        year: None,
     })
 }
 
@@ -298,6 +301,9 @@ fn parse_two_row_item(item: &Value, is_auto: bool) -> Option<Track> {
         thumbnail_url,
         is_auto_recommended: is_auto,
         local_file_path: None,
+        replay_gain_db: None,
+        track_number: None,
+        year: None,
     })
 }
 
@@ -330,6 +336,9 @@ fn parse_playlist_panel_video(item: &Value, is_auto: bool) -> Option<Track> {
         thumbnail_url,
         is_auto_recommended: is_auto,
         local_file_path: None,
+        replay_gain_db: None,
+        track_number: None,
+        year: None,
     })
 }
 
@@ -398,6 +407,9 @@ fn extract_search_tracks_from_data(data: &Value) -> Vec<Track> {
                             thumbnail_url: thumb,
                             is_auto_recommended: false,
                             local_file_path: None,
+                            replay_gain_db: None,
+                            track_number: None,
+                            year: None,
                         });
                     }
                 }
@@ -1416,6 +1428,9 @@ pub async fn import_youtube_playlist(
             thumbnail_url: meta.thumbnail_url.clone(),
             is_auto_recommended: false,
             local_file_path: None,
+            replay_gain_db: None,
+            track_number: None,
+            year: None,
         }];
         if let Ok(recs) = get_radio_recommendations(state, &video_id).await {
             tracks.extend(recs.into_iter().take(15));

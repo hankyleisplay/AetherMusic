@@ -265,6 +265,10 @@ pub fn cached_entry_to_stream(entry: &CachedAudioEntry, path: &Path) -> CachedSt
         quality_label: entry.quality_label.clone(),
         engine_used: "local-cache (Cache Hit)".to_string(),
         fetched_at: std::time::Instant::now(),
+        request_user_agent: None,
+        close_connection: false,
+        client_name: "local-cache".to_string(),
+        loudness_db: None,
     }
 }
 
@@ -457,9 +461,15 @@ pub async fn cache_audio_stream(
     let dest = cache_dir.join(&file_name);
     let tmp = cache_dir.join(format!("{file_name}.{}.tmp", now_ms()));
 
-    let resp = state
-        .http_client
-        .get(&extracted.direct_url)
+    let client = ytdlp::build_http_client_for_stream(extracted.close_connection, 60);
+    let mut req = client.get(&extracted.direct_url);
+    if let Some(ref ua) = extracted.request_user_agent {
+        req = req.header(reqwest::header::USER_AGENT, ua);
+    }
+    if extracted.close_connection {
+        req = req.header(reqwest::header::CONNECTION, "close");
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("下載串流寫入快取失敗: {e}"))?;
@@ -939,9 +949,15 @@ pub async fn download_track_offline(
 
     if raw_bytes.is_none() {
         let extracted = ytdlp::extract_stream_network(state, &safe_id, "high").await?;
-        let resp = state
-            .http_client
-            .get(&extracted.direct_url)
+        let client = ytdlp::build_http_client_for_stream(extracted.close_connection, 60);
+        let mut req = client.get(&extracted.direct_url);
+        if let Some(ref ua) = extracted.request_user_agent {
+            req = req.header(reqwest::header::USER_AGENT, ua);
+        }
+        if extracted.close_connection {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("下載離線音訊失敗: {e}"))?;
@@ -1086,14 +1102,89 @@ fn decode_id3_text_payload(payload: &[u8]) -> Option<String> {
     }
 }
 
-fn parse_id3v2_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
-    let mut title = None;
-    let mut artist = None;
-    let mut album = None;
-    let mut cover = None;
+#[derive(Debug, Default, Clone)]
+pub struct LocalAudioMetadata {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub cover: Option<String>,
+    pub replay_gain_db: Option<f64>,
+    pub track_number: Option<u32>,
+    pub year: Option<String>,
+}
+
+pub fn parse_replay_gain_db(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = trimmed
+        .split(|c: char| c.is_whitespace() || c == 'd' || c == 'D')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let val = token.parse::<f64>().ok()?;
+    if val.is_finite() && (-30.0..=30.0).contains(&val) {
+        Some((val * 100.0).round() / 100.0)
+    } else {
+        None
+    }
+}
+
+fn parse_track_number(raw: &str) -> Option<u32> {
+    let head = raw.trim().split('/').next()?.trim();
+    let n = head.parse::<u32>().ok()?;
+    if n > 0 { Some(n) } else { None }
+}
+
+fn parse_year(raw: &str) -> Option<String> {
+    let digits: String = raw.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 4 {
+        Some(digits[..4].to_string())
+    } else {
+        None
+    }
+}
+
+fn decode_id3_txxx(payload: &[u8]) -> Option<(String, String)> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let enc = payload[0];
+    let raw = &payload[1..];
+    let (desc_bytes, val_bytes) = if enc == 1 || enc == 2 {
+        let mut split_at = None;
+        let mut i = 0;
+        while i + 1 < raw.len() {
+            if raw[i] == 0 && raw[i + 1] == 0 {
+                split_at = Some(i);
+                break;
+            }
+            i += 2;
+        }
+        let idx = split_at?;
+        (&raw[..idx], &raw[(idx + 2).min(raw.len())..])
+    } else {
+        let idx = raw.iter().position(|&b| b == 0)?;
+        (&raw[..idx], &raw[(idx + 1).min(raw.len())..])
+    };
+    let mut d_buf = Vec::with_capacity(1 + desc_bytes.len());
+    d_buf.push(enc);
+    d_buf.extend_from_slice(desc_bytes);
+    let mut v_buf = Vec::with_capacity(1 + val_bytes.len());
+    v_buf.push(enc);
+    v_buf.extend_from_slice(val_bytes);
+    let desc = decode_id3_text_payload(&d_buf)?;
+    let val = decode_id3_text_payload(&v_buf)?;
+    Some((desc, val))
+}
+
+fn parse_id3v2_metadata(bytes: &[u8]) -> LocalAudioMetadata {
+    let mut meta = LocalAudioMetadata::default();
+    let mut album_gain: Option<f64> = None;
 
     if bytes.len() < 10 || &bytes[0..3] != b"ID3" {
-        return (title, artist, album, cover);
+        return meta;
     }
     let version = bytes[3];
     let tag_size = (((bytes[6] & 0x7F) as usize) << 21)
@@ -1103,7 +1194,7 @@ fn parse_id3v2_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option
     let end = (10 + tag_size).min(bytes.len());
     let mut off = 10usize;
     if version < 3 {
-        return (title, artist, album, cover);
+        return meta;
     }
 
     while off + 10 <= end {
@@ -1124,16 +1215,35 @@ fn parse_id3v2_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option
         }
         let payload = &bytes[off + 10..off + 10 + frame_size];
         match frame_id {
-            b"TIT2" => title = title.or_else(|| decode_id3_text_payload(payload)),
-            b"TPE1" => artist = artist.or_else(|| decode_id3_text_payload(payload)),
-            b"TALB" => album = album.or_else(|| decode_id3_text_payload(payload)),
-            b"APIC" if cover.is_none() && payload.len() > 4 => {
+            b"TIT2" => meta.title = meta.title.or_else(|| decode_id3_text_payload(payload)),
+            b"TPE1" => meta.artist = meta.artist.or_else(|| decode_id3_text_payload(payload)),
+            b"TALB" => meta.album = meta.album.or_else(|| decode_id3_text_payload(payload)),
+            b"TRCK" => {
+                meta.track_number = meta
+                    .track_number
+                    .or_else(|| decode_id3_text_payload(payload).and_then(|s| parse_track_number(&s)));
+            }
+            b"TYER" | b"TDRC" => {
+                meta.year = meta
+                    .year
+                    .or_else(|| decode_id3_text_payload(payload).and_then(|s| parse_year(&s)));
+            }
+            b"TXXX" => {
+                if let Some((desc, val)) = decode_id3_txxx(payload) {
+                    let key = desc.trim().to_ascii_uppercase();
+                    if key == "REPLAYGAIN_TRACK_GAIN" {
+                        meta.replay_gain_db = meta.replay_gain_db.or_else(|| parse_replay_gain_db(&val));
+                    } else if key == "REPLAYGAIN_ALBUM_GAIN" {
+                        album_gain = album_gain.or_else(|| parse_replay_gain_db(&val));
+                    }
+                }
+            }
+            b"APIC" if meta.cover.is_none() && payload.len() > 4 => {
                 let enc = payload[0];
                 if let Some(mime_end) = payload[1..].iter().position(|&b| b == 0) {
                     let mime_raw = String::from_utf8_lossy(&payload[1..1 + mime_end]).to_string();
                     let after_mime = 1 + mime_end + 1;
                     if after_mime + 1 < payload.len() {
-                        // skip picture_type (1 byte) + description (null-terminated)
                         let desc_start = after_mime + 1;
                         let img_start = if enc == 1 || enc == 2 {
                             let mut pos = desc_start;
@@ -1157,7 +1267,7 @@ fn parse_id3v2_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option
                             } else {
                                 "image/jpeg"
                             };
-                            cover = Some(format!("data:{mime};base64,{}", encode_base64(img_bytes)));
+                            meta.cover = Some(format!("data:{mime};base64,{}", encode_base64(img_bytes)));
                         }
                     }
                 }
@@ -1167,17 +1277,18 @@ fn parse_id3v2_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option
         off += 10 + frame_size;
     }
 
-    (title, artist, album, cover)
+    if meta.replay_gain_db.is_none() {
+        meta.replay_gain_db = album_gain;
+    }
+    meta
 }
 
-fn parse_flac_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
-    let mut title = None;
-    let mut artist = None;
-    let mut album = None;
-    let mut cover = None;
+fn parse_flac_metadata(bytes: &[u8]) -> LocalAudioMetadata {
+    let mut meta = LocalAudioMetadata::default();
+    let mut album_gain: Option<f64> = None;
 
     if bytes.len() < 8 || &bytes[0..4] != b"fLaC" {
-        return (title, artist, album, cover);
+        return meta;
     }
 
     let mut off = 4usize;
@@ -1199,7 +1310,7 @@ fn parse_flac_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option<
             if pos + 4 <= block.len() {
                 let count = u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]]) as usize;
                 pos += 4;
-                for _ in 0..count.min(128) {
+                for _ in 0..count.min(256) {
                     if pos + 4 > block.len() {
                         break;
                     }
@@ -1214,9 +1325,17 @@ fn parse_flac_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option<
                         let val = v.trim().to_string();
                         if !val.is_empty() {
                             match key.as_str() {
-                                "TITLE" => title = title.or(Some(val)),
-                                "ARTIST" | "ALBUMARTIST" => artist = artist.or(Some(val)),
-                                "ALBUM" => album = album.or(Some(val)),
+                                "TITLE" => meta.title = meta.title.or(Some(val)),
+                                "ARTIST" | "ALBUMARTIST" => meta.artist = meta.artist.or(Some(val)),
+                                "ALBUM" => meta.album = meta.album.or(Some(val)),
+                                "TRACKNUMBER" => meta.track_number = meta.track_number.or_else(|| parse_track_number(&val)),
+                                "DATE" | "YEAR" => meta.year = meta.year.or_else(|| parse_year(&val)),
+                                "REPLAYGAIN_TRACK_GAIN" => {
+                                    meta.replay_gain_db = meta.replay_gain_db.or_else(|| parse_replay_gain_db(&val));
+                                }
+                                "REPLAYGAIN_ALBUM_GAIN" => {
+                                    album_gain = album_gain.or_else(|| parse_replay_gain_db(&val));
+                                }
                                 _ => {}
                             }
                         }
@@ -1224,7 +1343,7 @@ fn parse_flac_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option<
                     pos += c_len;
                 }
             }
-        } else if block_type == 6 && cover.is_none() && block.len() >= 32 {
+        } else if block_type == 6 && meta.cover.is_none() && block.len() >= 32 {
             let mut pos = 4usize;
             if pos + 4 <= block.len() {
                 let mime_len = u32::from_be_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]]) as usize;
@@ -1239,7 +1358,7 @@ fn parse_flac_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option<
                         pos += 4;
                         if pic_len > 8 && pic_len <= 2_000_000 && pos + pic_len <= block.len() {
                             let mime = if mime_str.contains("png") { "image/png" } else { "image/jpeg" };
-                            cover = Some(format!("data:{mime};base64,{}", encode_base64(&block[pos..pos + pic_len])));
+                            meta.cover = Some(format!("data:{mime};base64,{}", encode_base64(&block[pos..pos + pic_len])));
                         }
                     }
                 }
@@ -1252,15 +1371,19 @@ fn parse_flac_metadata(bytes: &[u8]) -> (Option<String>, Option<String>, Option<
         }
     }
 
-    (title, artist, album, cover)
+    if meta.replay_gain_db.is_none() {
+        meta.replay_gain_db = album_gain;
+    }
+    meta
 }
 
-fn find_mp4_atom_text(haystack: &[u8], atom: &[u8; 4]) -> Option<String> {
+fn find_mp4_atom_data<'a>(haystack: &'a [u8], atom: &[u8; 4]) -> Option<(u32, &'a [u8])> {
     let pos = haystack.windows(4).position(|w| w == atom)?;
     if pos + 16 > haystack.len() {
         return None;
     }
-    let data_pos = haystack[pos..].windows(4).position(|w| w == b"data")?;
+    let search_end = (pos + 2_100_000).min(haystack.len());
+    let data_pos = haystack[pos..search_end].windows(4).position(|w| w == b"data")?;
     let abs = pos + data_pos;
     if abs < 4 || abs + 12 > haystack.len() {
         return None;
@@ -1274,25 +1397,88 @@ fn find_mp4_atom_text(haystack: &[u8], atom: &[u8; 4]) -> Option<String> {
     if data_box_len <= 16 || abs - 4 + data_box_len > haystack.len() {
         return None;
     }
-    let text_bytes = &haystack[abs + 12..abs - 4 + data_box_len];
-    let text = String::from_utf8_lossy(text_bytes).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    let data_type = u32::from_be_bytes([
+        haystack[abs + 4],
+        haystack[abs + 5],
+        haystack[abs + 6],
+        haystack[abs + 7],
+    ]);
+    Some((data_type, &haystack[abs + 12..abs - 4 + data_box_len]))
 }
 
-pub fn parse_local_audio_metadata(path: &Path) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+fn find_mp4_atom_text(haystack: &[u8], atom: &[u8; 4]) -> Option<String> {
+    let (_dtype, text_bytes) = find_mp4_atom_data(haystack, atom)?;
+    let text = String::from_utf8_lossy(text_bytes).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn find_mp4_cover(haystack: &[u8]) -> Option<String> {
+    let (dtype, img_bytes) = find_mp4_atom_data(haystack, b"covr")?;
+    if img_bytes.len() < 8 || img_bytes.len() > 2_000_000 {
+        return None;
+    }
+    let mime = if dtype == 14 || img_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
+    Some(format!("data:{mime};base64,{}", encode_base64(img_bytes)))
+}
+
+fn find_mp4_track_number(haystack: &[u8]) -> Option<u32> {
+    let (_dtype, bytes) = find_mp4_atom_data(haystack, b"trkn")?;
+    if bytes.len() >= 4 {
+        let num = u16::from_be_bytes([bytes[2], bytes[3]]) as u32;
+        if num > 0 {
+            return Some(num);
+        }
+    }
+    None
+}
+
+fn find_mp4_replay_gain(haystack: &[u8]) -> Option<f64> {
+    let needle = b"replaygain_track_gain";
+    let lower: Vec<u8> = haystack.iter().map(|b| b.to_ascii_lowercase()).collect();
+    let pos = lower.windows(needle.len()).position(|w| w == needle)?;
+    let search_end = (pos + 256).min(haystack.len());
+    let data_rel = haystack[pos..search_end].windows(4).position(|w| w == b"data")?;
+    let abs = pos + data_rel;
+    if abs < 4 || abs + 12 > haystack.len() {
+        return None;
+    }
+    let data_box_len = u32::from_be_bytes([
+        haystack[abs - 4],
+        haystack[abs - 3],
+        haystack[abs - 2],
+        haystack[abs - 1],
+    ]) as usize;
+    if data_box_len <= 16 || abs - 4 + data_box_len > haystack.len() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&haystack[abs + 12..abs - 4 + data_box_len]);
+    parse_replay_gain_db(&raw)
+}
+
+fn parse_mp4_buffer(buf: &[u8], meta: &mut LocalAudioMetadata) {
+    meta.title = meta.title.take().or_else(|| find_mp4_atom_text(buf, b"\xa9nam"));
+    meta.artist = meta.artist.take().or_else(|| find_mp4_atom_text(buf, b"\xa9ART"));
+    meta.album = meta.album.take().or_else(|| find_mp4_atom_text(buf, b"\xa9alb"));
+    meta.year = meta.year.take().or_else(|| find_mp4_atom_text(buf, b"\xa9day").and_then(|s| parse_year(&s)));
+    meta.track_number = meta.track_number.or_else(|| find_mp4_track_number(buf));
+    meta.cover = meta.cover.take().or_else(|| find_mp4_cover(buf));
+    meta.replay_gain_db = meta.replay_gain_db.or_else(|| find_mp4_replay_gain(buf));
+}
+
+pub fn parse_local_audio_metadata(path: &Path) -> LocalAudioMetadata {
     use std::io::{Read, Seek};
     let Ok(mut file) = std::fs::File::open(path) else {
-        return (None, None, None, None);
+        return LocalAudioMetadata::default();
     };
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let head_len = (file_len as usize).min(524_288);
+    let head_len = (file_len as usize).min(2_200_000);
     let mut buf = vec![0u8; head_len];
     if file.read_exact(&mut buf).is_err() {
-        return (None, None, None, None);
+        return LocalAudioMetadata::default();
     }
 
     if buf.starts_with(b"ID3") {
@@ -1304,35 +1490,70 @@ pub fn parse_local_audio_metadata(path: &Path) -> (Option<String>, Option<String
 
     // MP4 / M4A / ALAC: search head and tail (since udta/moov may sit at the end)
     if buf.get(4..8) == Some(b"ftyp") {
-        let mut title = find_mp4_atom_text(&buf, b"\xa9nam");
-        let mut artist = find_mp4_atom_text(&buf, b"\xa9ART");
-        let mut album = find_mp4_atom_text(&buf, b"\xa9alb");
-        if (title.is_none() || artist.is_none()) && file_len > head_len as u64 {
-            let tail_len = (file_len as usize).min(262_144);
+        let mut meta = LocalAudioMetadata::default();
+        parse_mp4_buffer(&buf, &mut meta);
+        if (meta.title.is_none() || meta.artist.is_none() || meta.cover.is_none()) && file_len > head_len as u64 {
+            let tail_len = (file_len as usize).min(1_048_576);
             if file.seek(std::io::SeekFrom::End(-(tail_len as i64))).is_ok() {
                 let mut tail = vec![0u8; tail_len];
                 if file.read_exact(&mut tail).is_ok() {
-                    title = title.or_else(|| find_mp4_atom_text(&tail, b"\xa9nam"));
-                    artist = artist.or_else(|| find_mp4_atom_text(&tail, b"\xa9ART"));
-                    album = album.or_else(|| find_mp4_atom_text(&tail, b"\xa9alb"));
+                    parse_mp4_buffer(&tail, &mut meta);
                 }
             }
         }
-        return (title, artist, album, None);
+        return meta;
     }
 
-    (None, None, None, None)
+    LocalAudioMetadata::default()
+}
+
+pub fn find_folder_cover(dir: &Path) -> Option<String> {
+    const CANDIDATES: &[&str] = &[
+        "cover.jpg",
+        "cover.jpeg",
+        "folder.jpg",
+        "folder.jpeg",
+        "front.jpg",
+        "album.jpg",
+        "cover.png",
+        "folder.png",
+        "front.png",
+    ];
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut by_lower: HashMap<String, PathBuf> = HashMap::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                by_lower.insert(name.to_ascii_lowercase(), p);
+            }
+        }
+    }
+    for cand in CANDIDATES {
+        if let Some(p) = by_lower.get(*cand) {
+            if let Ok(m) = std::fs::metadata(p) {
+                if m.len() > 8 && m.len() <= 2_000_000 {
+                    if let Ok(bytes) = std::fs::read(p) {
+                        let is_png = cand.ends_with(".png") || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
+                        let mime = if is_png { "image/png" } else { "image/jpeg" };
+                        return Some(format!("data:{mime};base64,{}", encode_base64(&bytes)));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn collect_audio_files_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 3 || out.len() >= 500 {
+    if depth > 6 || out.len() >= 2000 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if out.len() >= 500 {
+        if out.len() >= 2000 {
             break;
         }
         let path = entry.path();
@@ -1402,11 +1623,19 @@ pub async fn scan_local_music_dir(
         let mut files = Vec::new();
         collect_audio_files_recursive(&root_clone, 0, &mut files);
         files.sort();
-        files
+        let mut folder_cover_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut built: Vec<Track> = files
             .into_iter()
             .map(|p| {
                 let full_str = p.to_string_lossy().to_string();
-                let (title_opt, artist_opt, album_opt, cover_opt) = parse_local_audio_metadata(&p);
+                let meta = parse_local_audio_metadata(&p);
+                let cover = meta.cover.or_else(|| {
+                    let parent = p.parent()?.to_path_buf();
+                    folder_cover_cache
+                        .entry(parent.clone())
+                        .or_insert_with(|| find_folder_cover(&parent))
+                        .clone()
+                });
                 let stem = p
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -1421,21 +1650,34 @@ pub async fn scan_local_music_dir(
                     .parent()
                     .and_then(|d| d.file_name())
                     .and_then(|s| s.to_str())
-                    .unwrap_or("本機無損音檔")
+                    .unwrap_or("本機音檔")
                     .to_string();
                 Track {
                     video_id: format!("local-{:016x}", fnv1a_64(&full_str)),
-                    title: title_opt.unwrap_or(stem),
-                    artist: artist_opt.unwrap_or(parent_name),
-                    album: album_opt.unwrap_or(ext),
+                    title: meta.title.unwrap_or(stem),
+                    artist: meta.artist.unwrap_or_else(|| parent_name.clone()),
+                    album: meta.album.unwrap_or_else(|| {
+                        if parent_name.is_empty() { ext } else { parent_name }
+                    }),
                     duration_text: "Local".to_string(),
                     duration_seconds: 0,
-                    thumbnail_url: cover_opt.unwrap_or_default(),
+                    thumbnail_url: cover.unwrap_or_default(),
                     is_auto_recommended: false,
                     local_file_path: Some(full_str),
+                    replay_gain_db: meta.replay_gain_db,
+                    track_number: meta.track_number,
+                    year: meta.year,
                 }
             })
-            .collect::<Vec<Track>>()
+            .collect();
+        built.sort_by(|a, b| {
+            a.album
+                .to_lowercase()
+                .cmp(&b.album.to_lowercase())
+                .then_with(|| a.track_number.unwrap_or(u32::MAX).cmp(&b.track_number.unwrap_or(u32::MAX)))
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        built
     })
     .await
     .map_err(|e| format!("掃描本機資料夾失敗: {e}"))?;

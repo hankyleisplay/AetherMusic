@@ -5,8 +5,11 @@ import {
   ArrowLeft,
   ArrowUpCircle,
   BarChart3,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Compass,
+  Copy,
   CopyCheck,
   Disc3,
   Download,
@@ -32,9 +35,9 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Pause,
+  PictureInPicture2,
   Play,
   Plus,
-  Radio,
   RefreshCw,
   Repeat,
   Repeat1,
@@ -44,8 +47,10 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  Sliders,
   Sparkles,
   Trash2,
+  Upload,
   User,
   Volume2,
   VolumeX,
@@ -55,6 +60,8 @@ import {
   checkForUpdates,
   clearAudioCache,
   clearPlayHistoryDb,
+  discordClearPresence,
+  discordUpdatePresence,
   downloadTrack,
   exportPlaylistFile,
   getCacheStats,
@@ -67,6 +74,9 @@ import {
   getSongDetail,
   getStreamUrl,
   importYoutubePlaylist,
+  lastfmAuthenticate,
+  lastfmNowPlaying,
+  lastfmScrobble,
   loadUserStore,
   openExternalUrl,
   prefetchStream,
@@ -82,6 +92,8 @@ import {
   searchMusic,
   setCloseToTray as setCloseToTrayCmd,
   setMiniPlayerMode,
+  syncDesktopLyrics,
+  toggleDesktopLyrics,
   toggleFavoriteDb,
   triggerAudioCache,
   updateMediaSession,
@@ -89,12 +101,11 @@ import {
 import appIconUrl from "./assets/app-icon.png";
 import { AlbumArt } from "./components/AlbumArt";
 import {
-  DJ_VIBES,
-  DjMixConsole,
+  AudioStudioPanel,
   EQ_BAND_FREQS,
+  EQ_PRESET_BANDS,
   resolveEqBands,
-  type DjVibeOption,
-} from "./components/DjMixConsole";
+} from "./components/AudioStudioPanel";
 import { SpectrumCanvas } from "./components/SpectrumCanvas";
 import { StartupSplash } from "./components/StartupSplash";
 import { TrackTable } from "./components/TrackTable";
@@ -102,17 +113,20 @@ import type {
   AudioQuality,
   CacheStats,
   CustomPlaylist,
-  DjVibeId,
   EngineStatus,
   EntityDetail,
+  EqPreset,
   EqSettings,
   GlassMode,
   HomeSection,
   ListeningStats,
   LyricsResponse,
   NavTab,
+  ParametricEqSettings,
   PersistedSettings,
+  PlayerBarMode,
   RepeatMode,
+  ReplayGainMode,
   SearchFilter,
   SidePanelTab,
   SongMetadata,
@@ -122,6 +136,7 @@ import type {
   VisualizerStyle,
 } from "./types";
 import {
+  logAndroidDiagnostic,
   openAndroidExternalUrl,
   registerAndroidBackHandler,
   registerAndroidMediaActionHandler,
@@ -129,7 +144,22 @@ import {
   syncAndroidMediaNotification,
 } from "./utils/androidBridge";
 import { buildFallbackCoverSvgDataUrl } from "./utils/artworkFallback";
+import { mapFilterTypeToBiquad } from "./utils/autoEq";
 import { extractAlbumAccentRgb } from "./utils/colorExtract";
+import { computeReplayGainDb, dbToLinearGain } from "./utils/replayGain";
+import {
+  armSleepAfterCurrentTrack,
+  armSleepTimerMinutes,
+  cancelSleepTimer,
+  clearSleepStopLock,
+  createInitialSleepTimerState,
+  evaluateSleepOnTrackEnd,
+  evaluateSleepTimerTick,
+  getSleepFadeFactor,
+  getSleepRemainingSeconds,
+  shouldBlockAutoContinuation,
+  type SleepTimerState,
+} from "./utils/sleepTimer";
 
 const STORAGE_FAVS = "aethermusic_favorites_v1";
 const STORAGE_HISTORY = "aether_history_v1";
@@ -235,7 +265,7 @@ function loadJsonStorage<T>(key: string, fallback: T): T {
 }
 
 export default function App() {
-  const [appVersion, setAppVersion] = useState<string>("2026.11.0");
+  const [appVersion, setAppVersion] = useState<string>("2026.12.0");
   const [showSplash, setShowSplash] = useState(true);
   const [navTab, setNavTab] = useState<NavTab>("home");
   const [sidePanelOpen, setSidePanelOpen] = useState(true);
@@ -265,8 +295,6 @@ export default function App() {
         audioQuality: "lossless",
         glassMode: "acrylic",
         crossfadeSec: 5,
-        djVoiceEnabled: true,
-        djVibe: "club",
         eq: {
           low: 0,
           mid: 0,
@@ -274,10 +302,21 @@ export default function App() {
           preset: "flat",
           bands: new Array(10).fill(0),
           customBands: new Array(10).fill(0),
+          parametric: { enabled: false, profileName: "", preampDb: 0, bands: [] },
         },
         closeToTray: true,
         loudnessNorm: false,
         visualizerStyle: "bars",
+        replayGainMode: "off",
+        replayGainPreampDb: 0,
+        playerBarMode: "lyrics",
+        discordRpcEnabled: false,
+        discordClientId: "",
+        lastfmEnabled: false,
+        lastfmApiKey: "",
+        lastfmApiSecret: "",
+        lastfmSessionKey: "",
+        lastfmUsername: "",
       }),
     []
   );
@@ -311,17 +350,54 @@ export default function App() {
   const [visualizerStyle, setVisualizerStyle] = useState<VisualizerStyle>(
     initialSettings.visualizerStyle ?? "bars"
   );
+  const [replayGainMode, setReplayGainMode] = useState<ReplayGainMode>(
+    initialSettings.replayGainMode ?? "off"
+  );
+  const [replayGainPreampDb, setReplayGainPreampDb] = useState<number>(
+    initialSettings.replayGainPreampDb ?? 0
+  );
+  const [playerBarMode, setPlayerBarMode] = useState<PlayerBarMode>(
+    initialSettings.playerBarMode ?? "lyrics"
+  );
   const [fetchingRecs, setFetchingRecs] = useState(false);
 
-  // AI DJ Mix state
-  const [djEnabled, setDjEnabled] = useState(false);
-  const [djVibe, setDjVibe] = useState<DjVibeId>(initialSettings.djVibe);
-  const [djLoading, setDjLoading] = useState(false);
-  const [djComment, setDjComment] = useState("");
-  const [djVoiceEnabled, setDjVoiceEnabled] = useState<boolean>(initialSettings.djVoiceEnabled);
+  // Crossfade & EQ state
   const [crossfadeSec, setCrossfadeSec] = useState<number>(initialSettings.crossfadeSec);
   const [crossfadeActive, setCrossfadeActive] = useState(false);
   const [eq, setEq] = useState<EqSettings>(initialSettings.eq);
+
+  // Desktop Floating Lyrics, Discord RPC & Last.fm state
+  const [desktopLyricsOpen, setDesktopLyricsOpen] = useState(false);
+  const [discordRpcEnabled, setDiscordRpcEnabled] = useState<boolean>(
+    Boolean(initialSettings.discordRpcEnabled)
+  );
+  const [discordClientId, setDiscordClientId] = useState<string>(
+    initialSettings.discordClientId ?? ""
+  );
+  const [lastfmEnabled, setLastfmEnabled] = useState<boolean>(
+    Boolean(initialSettings.lastfmEnabled)
+  );
+  const [lastfmApiKey, setLastfmApiKey] = useState<string>(initialSettings.lastfmApiKey ?? "");
+  const [lastfmApiSecret, setLastfmApiSecret] = useState<string>(
+    initialSettings.lastfmApiSecret ?? ""
+  );
+  const [lastfmSessionKey, setLastfmSessionKey] = useState<string>(
+    initialSettings.lastfmSessionKey ?? ""
+  );
+  const [lastfmUsername, setLastfmUsername] = useState<string>(
+    initialSettings.lastfmUsername ?? ""
+  );
+  const [lastfmPasswordInput, setLastfmPasswordInput] = useState<string>("");
+  const [lastfmAuthLoading, setLastfmAuthLoading] = useState(false);
+
+  // Collapsible Settings Groups (UI Subtraction: only Audio open by default)
+  const [settingsOpenGroups, setSettingsOpenGroups] = useState<Record<string, boolean>>({
+    audio: true,
+    integrations: false,
+    cache: false,
+    updates: false,
+    system: false,
+  });
 
   // Song metadata & lyrics
   const [songDetail, setSongDetail] = useState<SongMetadata | null>(null);
@@ -354,6 +430,9 @@ export default function App() {
 
   const [localFolderPath, setLocalFolderPath] = useState<string>("");
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
+  const [localViewMode, setLocalViewMode] = useState<"albums" | "tracks" | "artists">("albums");
+  const [selectedLocalAlbum, setSelectedLocalAlbum] = useState<string | null>(null);
+  const [localSearchQuery, setLocalSearchQuery] = useState<string>("");
   const [scanningLocal, setScanningLocal] = useState(false);
   const [listeningStats, setListeningStats] = useState<ListeningStats>({
     totalListenSeconds: 0,
@@ -362,8 +441,8 @@ export default function App() {
     artistPlayCounts: {},
   });
 
-  // Sleep Timer & Mini Player
-  const [sleepMode, setSleepMode] = useState<"off" | "track" | "timer">("off");
+  // Timestamp-based Sleep Timer & Mini Player
+  const [sleepState, setSleepState] = useState<SleepTimerState>(() => createInitialSleepTimerState());
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number>(0);
   const [sleepMenuOpen, setSleepMenuOpen] = useState(false);
   const [miniMode, setMiniMode] = useState(false);
@@ -380,17 +459,19 @@ export default function App() {
   const [updatingApp, setUpdatingApp] = useState(false);
   const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null);
 
-  // Dual-deck Audio & 10-Band Web Audio DSP refs
+  // Dual-deck Audio (internal crossfade/gapless engine) & Web Audio DSP refs
   const audioARef = useRef<HTMLAudioElement | null>(null);
   const audioBRef = useRef<HTMLAudioElement | null>(null);
   const activeDeckRef = useRef<"A" | "B">("A");
-  const [activeDeck, setActiveDeck] = useState<"A" | "B">("A");
 
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioGraphConnectedRef = useRef<boolean>(false);
   const gainARef = useRef<GainNode | null>(null);
   const gainBRef = useRef<GainNode | null>(null);
-  const djBassSwapFilterRef = useRef<BiquadFilterNode | null>(null);
   const bandFiltersRef = useRef<BiquadFilterNode[]>([]);
+  const peqPreampGainRef = useRef<GainNode | null>(null);
+  const peqFiltersRef = useRef<BiquadFilterNode[]>([]);
+  const replayGainNodeRef = useRef<GainNode | null>(null);
   const pureDirectGainRef = useRef<GainNode | null>(null);
   const limiterGainRef = useRef<GainNode | null>(null);
   const normGainRef = useRef<GainNode | null>(null);
@@ -403,14 +484,13 @@ export default function App() {
   const repeatModeRef = useRef<RepeatMode>(repeatMode);
   const shuffleRef = useRef<boolean>(shuffle);
   const qualityRef = useRef<AudioQuality>(audioQuality);
-  const djEnabledRef = useRef<boolean>(djEnabled);
-  const djVoiceRef = useRef<boolean>(djVoiceEnabled);
   const crossfadeSecRef = useRef<number>(crossfadeSec);
   const lyricsOffsetsRef = useRef<Record<string, number>>(lyricsOffsetsMap);
-  const sleepModeRef = useRef(sleepMode);
+  const sleepStateRef = useRef<SleepTimerState>(sleepState);
   const proxyPortRef = useRef<number>(0);
 
   const playRequestIdRef = useRef<number>(0);
+  const streamErrorRetryRef = useRef<number>(-1);
   const crossfadeTriggeredReqRef = useRef<number>(-1);
   const cacheTriggeredReqRef = useRef<number>(-1);
   const gaplessPreloadedReqRef = useRef<number>(-1);
@@ -420,6 +500,9 @@ export default function App() {
   const restoredSeekSecRef = useRef<number>(0);
   const storeLoadedRef = useRef<boolean>(false);
   const lastSmtcSyncAtRef = useRef<number>(0);
+  const lastDiscordSyncAtRef = useRef<number>(0);
+  const lastfmScrobbledReqRef = useRef<number>(-1);
+  const trackStartTimestampRef = useRef<number>(0);
   const crossfadeCleanupTimerRef = useRef<number | null>(null);
   const playedIdsRef = useRef<Set<string>>(new Set());
   const recInFlightRef = useRef<boolean>(false);
@@ -427,7 +510,6 @@ export default function App() {
   const recordedTrackForStatRef = useRef<string>("");
 
   const lyricsMainActiveRef = useRef<HTMLButtonElement | null>(null);
-  const lyricsSideActiveRef = useRef<HTMLDivElement | null>(null);
 
   queueRef.current = queue;
   currentIndexRef.current = currentIndex;
@@ -435,20 +517,28 @@ export default function App() {
   repeatModeRef.current = repeatMode;
   shuffleRef.current = shuffle;
   qualityRef.current = audioQuality;
-  djEnabledRef.current = djEnabled;
-  djVoiceRef.current = djVoiceEnabled;
   crossfadeSecRef.current = crossfadeSec;
   lyricsOffsetsRef.current = lyricsOffsetsMap;
-  sleepModeRef.current = sleepMode;
+  sleepStateRef.current = sleepState;
   if (engineStatus?.proxyPort) {
     proxyPortRef.current = engineStatus.proxyPort;
   }
 
   const currentTrack =
     currentIndex >= 0 && currentIndex < queue.length ? queue[currentIndex] : null;
-  const nextTrack =
-    currentIndex >= 0 && currentIndex + 1 < queue.length ? queue[currentIndex + 1] : null;
   const favoriteIds = useMemo(() => new Set(favorites.map((t) => t.videoId)), [favorites]);
+
+  const replayGainResult = useMemo(
+    () =>
+      computeReplayGainDb({
+        mode: replayGainMode,
+        trackReplayGainDb: currentTrack?.replayGainDb,
+        streamLoudnessDb: streamInfo?.loudnessDb,
+        preampDb: replayGainPreampDb,
+        preventClipping: true,
+      }),
+    [currentTrack?.replayGainDb, replayGainMode, replayGainPreampDb, streamInfo?.loudnessDb]
+  );
 
   const showToast = useCallback((message: string, isError = false) => {
     setToast({ message, isError });
@@ -516,24 +606,40 @@ export default function App() {
       audioQuality,
       glassMode,
       crossfadeSec,
-      djVoiceEnabled,
-      djVibe,
       eq,
       closeToTray,
       loudnessNorm,
       visualizerStyle,
+      replayGainMode,
+      replayGainPreampDb,
+      playerBarMode,
+      discordRpcEnabled,
+      discordClientId,
+      lastfmEnabled,
+      lastfmApiKey,
+      lastfmApiSecret,
+      lastfmSessionKey,
+      lastfmUsername,
     }),
     [
       audioQuality,
       autoRadio,
       closeToTray,
       crossfadeSec,
-      djVibe,
-      djVoiceEnabled,
+      discordClientId,
+      discordRpcEnabled,
       eq,
       glassMode,
+      lastfmApiKey,
+      lastfmApiSecret,
+      lastfmEnabled,
+      lastfmSessionKey,
+      lastfmUsername,
       loudnessNorm,
+      playerBarMode,
       repeatMode,
+      replayGainMode,
+      replayGainPreampDb,
       shuffle,
       visualizerStyle,
       volume,
@@ -584,27 +690,49 @@ export default function App() {
   }, [persistSnapshot]);
 
   useEffect(() => {
-    const fadeFactor =
-      sleepMode === "timer" && sleepRemainingSec > 0 && sleepRemainingSec <= 10
-        ? sleepRemainingSec / 10
-        : 1;
+    const fadeFactor = getSleepFadeFactor(sleepState, Date.now());
     const v = muted ? 0 : volume * fadeFactor;
     if (audioARef.current) audioARef.current.volume = v;
     if (audioBRef.current) audioBRef.current.volume = v;
-  }, [volume, muted, sleepMode, sleepRemainingSec]);
+  }, [volume, muted, sleepState, sleepRemainingSec]);
 
-  // Sync live 10-band EQ parameters to Web Audio filters
+  // Sync live 10-band EQ & 16-slot AutoEq Parametric EQ to Web Audio filters
   useEffect(() => {
     const ctx = audioCtxRef.current;
-    if (!ctx || bandFiltersRef.current.length === 0) return;
+    if (!ctx) return;
     const now = ctx.currentTime;
     const bands = resolveEqBands(eq);
     bandFiltersRef.current.forEach((filter, i) => {
       filter.gain.setTargetAtTime(bands[i] ?? 0, now, 0.04);
     });
+
+    const peq = eq.parametric;
+    if (peqPreampGainRef.current) {
+      const preampGain = peq?.enabled ? dbToLinearGain(peq.preampDb || 0) : 1;
+      peqPreampGainRef.current.gain.setTargetAtTime(preampGain, now, 0.04);
+    }
+    peqFiltersRef.current.forEach((node, idx) => {
+      const slot = peq?.enabled ? peq.bands[idx] : undefined;
+      if (slot && slot.enabled) {
+        node.type = mapFilterTypeToBiquad(slot.filterType);
+        node.frequency.setTargetAtTime(Math.max(20, Math.min(22000, slot.freq)), now, 0.03);
+        node.Q.setTargetAtTime(Math.max(0.1, Math.min(20, slot.q)), now, 0.03);
+        node.gain.setTargetAtTime(Math.max(-24, Math.min(24, slot.gain)), now, 0.03);
+      } else {
+        node.type = "peaking";
+        node.gain.setTargetAtTime(0, now, 0.03);
+      }
+    });
   }, [eq]);
 
-  // Switch cleanly between Pure Direct, Limiter protection, and Loudness Normalization
+  // Sync ReplayGain linear attenuation/boost to Web Audio gain node
+  useEffect(() => {
+    const ctx = audioCtxRef.current;
+    if (!ctx || !replayGainNodeRef.current) return;
+    replayGainNodeRef.current.gain.setTargetAtTime(replayGainResult.linearGain, ctx.currentTime, 0.04);
+  }, [replayGainResult.linearGain]);
+
+  // Switch cleanly between DSP Bypass (Direct), Limiter protection, and Loudness Normalization
   useEffect(() => {
     const ctx = audioCtxRef.current;
     if (!ctx || !pureDirectGainRef.current || !limiterGainRef.current || !normGainRef.current) {
@@ -627,10 +755,12 @@ export default function App() {
     return activeDeckRef.current === "A" ? "B" : "A";
   }, []);
 
-  const ensureAudioGraph = useCallback(() => {
+  const ensureAudioGraph = useCallback(async () => {
     const aA = audioARef.current;
     const aB = audioBRef.current;
     if (!aA || !aB) return;
+
+    const isAndroid = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
 
     try {
       if (!audioCtxRef.current) {
@@ -638,14 +768,33 @@ export default function App() {
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!Ctx) return;
-
         const ctx = new Ctx({ latencyHint: "playback" });
+        ctx.onstatechange = () => {
+          logAndroidDiagnostic("debug", `AudioContext state -> ${ctx.state}`);
+        };
+        audioCtxRef.current = ctx;
+      }
 
-        const bassSwap = ctx.createBiquadFilter();
-        bassSwap.type = "lowshelf";
-        bassSwap.frequency.value = 85;
-        bassSwap.gain.value = 0;
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") {
+        try {
+          await ctx.resume();
+        } catch (err) {
+          logAndroidDiagnostic("warn", `AudioContext resume deferred: ${String(err)}`);
+        }
+      }
 
+      // On Android WebView, calling createMediaElementSource while AudioContext is suspended
+      // silences HTMLAudioElement output completely. Keep native <audio> unrouted until running.
+      if (isAndroid && ctx.state !== "running" && !audioGraphConnectedRef.current) {
+        logAndroidDiagnostic(
+          "warn",
+          `Skipping Web Audio hijack while AudioContext is ${ctx.state}; playing via native <audio>`
+        );
+        return;
+      }
+
+      if (!audioGraphConnectedRef.current) {
         const initialBands = resolveEqBands(eq);
         const eqNodes = EQ_BAND_FREQS.map((freq, idx) => {
           const f = ctx.createBiquadFilter();
@@ -655,6 +804,31 @@ export default function App() {
           f.gain.value = initialBands[idx] ?? 0;
           return f;
         });
+
+        const peqPreamp = ctx.createGain();
+        peqPreamp.gain.value = eq.parametric?.enabled
+          ? dbToLinearGain(eq.parametric.preampDb || 0)
+          : 1;
+
+        const peqNodes = Array.from({ length: 16 }, (_, idx) => {
+          const f = ctx.createBiquadFilter();
+          const slot = eq.parametric?.enabled ? eq.parametric.bands[idx] : undefined;
+          if (slot && slot.enabled) {
+            f.type = mapFilterTypeToBiquad(slot.filterType);
+            f.frequency.value = Math.max(20, Math.min(22000, slot.freq));
+            f.Q.value = Math.max(0.1, Math.min(20, slot.q));
+            f.gain.value = Math.max(-24, Math.min(24, slot.gain));
+          } else {
+            f.type = "peaking";
+            f.frequency.value = 1000;
+            f.Q.value = 1.0;
+            f.gain.value = 0;
+          }
+          return f;
+        });
+
+        const rgGain = ctx.createGain();
+        rgGain.gain.value = replayGainResult.linearGain;
 
         const limiter = ctx.createDynamicsCompressor();
         limiter.threshold.value = -0.5;
@@ -694,16 +868,26 @@ export default function App() {
 
         srcA.connect(gainA);
         srcB.connect(gainB);
-        gainA.connect(bassSwap);
-        gainB.connect(bassSwap);
 
-        let chainHead: AudioNode = bassSwap;
-        for (const node of eqNodes) {
+        let chainHead: AudioNode = eqNodes[0];
+        gainA.connect(chainHead);
+        gainB.connect(chainHead);
+        for (let i = 1; i < eqNodes.length; i++) {
+          chainHead.connect(eqNodes[i]);
+          chainHead = eqNodes[i];
+        }
+
+        chainHead.connect(peqPreamp);
+        chainHead = peqPreamp;
+        for (const node of peqNodes) {
           chainHead.connect(node);
           chainHead = node;
         }
 
-        // Branch 1: Pure Direct
+        chainHead.connect(rgGain);
+        chainHead = rgGain;
+
+        // Branch 1: DSP Bypass (Direct)
         chainHead.connect(pureDirectGain);
         pureDirectGain.connect(analyserNode);
 
@@ -712,7 +896,7 @@ export default function App() {
         limiter.connect(limiterGain);
         limiterGain.connect(analyserNode);
 
-        // Branch 3: Loudness Normalization
+        // Branch 3: Dynamic Loudness Compressor
         chainHead.connect(normComp);
         normComp.connect(normMakeup);
         normMakeup.connect(normGain);
@@ -720,45 +904,91 @@ export default function App() {
 
         analyserNode.connect(ctx.destination);
 
-        audioCtxRef.current = ctx;
+        audioGraphConnectedRef.current = true;
         gainARef.current = gainA;
         gainBRef.current = gainB;
-        djBassSwapFilterRef.current = bassSwap;
         bandFiltersRef.current = eqNodes;
+        peqPreampGainRef.current = peqPreamp;
+        peqFiltersRef.current = peqNodes;
+        replayGainNodeRef.current = rgGain;
         pureDirectGainRef.current = pureDirectGain;
         limiterGainRef.current = limiterGain;
         normGainRef.current = normGain;
         setAnalyser(analyserNode);
       }
-
-      if (audioCtxRef.current?.state === "suspended") {
-        void audioCtxRef.current.resume();
-      }
-    } catch {
-      // Fallback safely if Web Audio creation isn't supported
+    } catch (err) {
+      logAndroidDiagnostic("warn", `Web Audio graph fallback: ${String(err)}`);
     }
-  }, [eq, loudnessNorm, pureDirect]);
+  }, [eq, loudnessNorm, pureDirect, replayGainResult.linearGain]);
 
-  const speakDjTransition = useCallback((track: Track, vibeLabel?: string) => {
-    const script = vibeLabel
-      ? `已切換至 ${vibeLabel}，接下來為您無縫混音播放 ${track.artist} 的 ${track.title}`
-      : `接下來無縫接歌，帶來 ${track.artist} 的 ${track.title}`;
-    setDjComment(script);
+  // Unlock suspended AudioContext on first user gesture (crucial on Android WebView)
+  useEffect(() => {
+    const unlock = () => {
+      if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
+    };
+    window.addEventListener("pointerdown", unlock, { passive: true });
+    window.addEventListener("touchstart", unlock, { passive: true });
+    window.addEventListener("keydown", unlock, { passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("touchstart", unlock);
+      window.removeEventListener("keydown", unlock);
+    };
+  }, []);
 
-    if (!djVoiceRef.current || typeof window === "undefined" || !("speechSynthesis" in window)) {
+  const handleEqPresetChange = useCallback((preset: EqPreset) => {
+    if (preset === "custom") {
+      setEq((prev) => ({
+        ...prev,
+        preset: "custom",
+        bands: prev.customBands && prev.customBands.length === 10 ? [...prev.customBands] : resolveEqBands(prev),
+      }));
       return;
     }
-    try {
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(script);
-      utter.lang = "zh-TW";
-      utter.rate = 1.04;
-      utter.pitch = 1.0;
-      utter.volume = 0.88;
-      window.speechSynthesis.speak(utter);
-    } catch {
-      // ignore speech synthesis errors on headless/unsupported webviews
-    }
+    const nextBands = [...EQ_PRESET_BANDS[preset]];
+    setEq((prev) => ({
+      ...prev,
+      preset,
+      low: nextBands[1] ?? 0,
+      mid: nextBands[5] ?? 0,
+      high: nextBands[8] ?? 0,
+      bands: nextBands,
+    }));
+  }, []);
+
+  const handleEqBandChange = useCallback((bandIndex: number, value: number) => {
+    setEq((prev) => {
+      const nextBands = [...resolveEqBands(prev)];
+      nextBands[bandIndex] = value;
+      return {
+        ...prev,
+        preset: "custom",
+        low: nextBands[1] ?? 0,
+        mid: nextBands[5] ?? 0,
+        high: nextBands[8] ?? 0,
+        bands: nextBands,
+        customBands: nextBands,
+      };
+    });
+  }, []);
+
+  const handleEqReset = useCallback(() => {
+    const flat = new Array(10).fill(0);
+    setEq((prev) => ({
+      ...prev,
+      low: 0,
+      mid: 0,
+      high: 0,
+      preset: "flat",
+      bands: flat,
+    }));
+    showToast("已將 10 段等化器重設為平坦");
+  }, [showToast]);
+
+  const handleParametricEqChange = useCallback((next: ParametricEqSettings) => {
+    setEq((prev) => ({ ...prev, parametric: next }));
   }, []);
 
   const refreshEngineStatus = useCallback(
@@ -931,8 +1161,6 @@ export default function App() {
           setAudioQuality((store.settings.audioQuality as AudioQuality) || "lossless");
           setGlassMode((store.settings.glassMode as GlassMode) || "acrylic");
           setCrossfadeSec(store.settings.crossfadeSec ?? 5);
-          setDjVoiceEnabled(store.settings.djVoiceEnabled ?? true);
-          setDjVibe((store.settings.djVibe as DjVibeId) || "club");
           if (store.settings.eq) {
             setEq(store.settings.eq);
           }
@@ -940,6 +1168,32 @@ export default function App() {
           setLoudnessNorm(Boolean(store.settings.loudnessNorm));
           if (store.settings.visualizerStyle) {
             setVisualizerStyle(store.settings.visualizerStyle);
+          }
+          if (store.settings.replayGainMode) {
+            setReplayGainMode(store.settings.replayGainMode as ReplayGainMode);
+          }
+          if (typeof store.settings.replayGainPreampDb === "number") {
+            setReplayGainPreampDb(store.settings.replayGainPreampDb);
+          }
+          if (store.settings.playerBarMode) {
+            setPlayerBarMode(store.settings.playerBarMode as PlayerBarMode);
+          }
+          setDiscordRpcEnabled(Boolean(store.settings.discordRpcEnabled));
+          if (store.settings.discordClientId !== undefined) {
+            setDiscordClientId(store.settings.discordClientId);
+          }
+          setLastfmEnabled(Boolean(store.settings.lastfmEnabled));
+          if (store.settings.lastfmApiKey !== undefined) {
+            setLastfmApiKey(store.settings.lastfmApiKey);
+          }
+          if (store.settings.lastfmApiSecret !== undefined) {
+            setLastfmApiSecret(store.settings.lastfmApiSecret);
+          }
+          if (store.settings.lastfmSessionKey !== undefined) {
+            setLastfmSessionKey(store.settings.lastfmSessionKey);
+          }
+          if (store.settings.lastfmUsername !== undefined) {
+            setLastfmUsername(store.settings.lastfmUsername);
           }
         }
 
@@ -1051,46 +1305,157 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [isPlaying, currentTrack]);
 
-  // Sleep timer countdown & 10s smooth fade-out
+  // Hard stop for Sleep Timer: halts both decks, cancels pending crossfade & in-flight requests,
+  // and locks stoppedBySleep = true until manual user play action.
+  const stopForSleepTimer = useCallback(
+    (message: string) => {
+      const stoppedState: SleepTimerState = {
+        mode: "off",
+        targetEndMs: null,
+        stoppedBySleep: true,
+      };
+      sleepStateRef.current = stoppedState;
+      setSleepState(stoppedState);
+      setSleepRemainingSec(0);
+
+      // Invalidate any in-flight play/crossfade/recommendation async continuations
+      playRequestIdRef.current += 1;
+      gaplessPreloadedUrlRef.current = null;
+      if (crossfadeCleanupTimerRef.current !== null) {
+        window.clearTimeout(crossfadeCleanupTimerRef.current);
+        crossfadeCleanupTimerRef.current = null;
+      }
+      setCrossfadeActive(false);
+
+      const a = audioARef.current;
+      const b = audioBRef.current;
+      if (a) a.pause();
+      if (b) b.pause();
+      setIsPlaying(false);
+      setIsBuffering(false);
+
+      const track = queueRef.current[currentIndexRef.current];
+      const activeAudio = activeDeckRef.current === "A" ? a : b;
+      const pos = activeAudio && Number.isFinite(activeAudio.currentTime) ? activeAudio.currentTime : 0;
+      if (track) {
+        const dur =
+          activeAudio && Number.isFinite(activeAudio.duration) && activeAudio.duration > 0
+            ? activeAudio.duration
+            : track.durationSeconds;
+        updateMediaSession({
+          title: track.title,
+          artist: track.artist,
+          album: track.album || "AetherMusic",
+          coverUrl: track.thumbnailUrl || null,
+          durationSecs: dur,
+          positionSecs: pos,
+          isPlaying: false,
+        }).catch(() => {});
+        syncAndroidMediaNotification({
+          title: track.title,
+          artist: track.artist,
+          album: track.album || "AetherMusic",
+          coverUrl: track.thumbnailUrl || null,
+          durationSecs: dur,
+          positionSecs: pos,
+          isPlaying: false,
+        });
+      }
+      showToast(message);
+    },
+    [showToast]
+  );
+
+  // Timestamp-based Sleep Timer evaluation (immune to background WebView setInterval throttling)
   useEffect(() => {
-    if (sleepMode !== "timer") return;
-    const timer = window.setInterval(() => {
-      setSleepRemainingSec((prev) => {
-        if (prev <= 1) {
-          const a = audioARef.current;
-          const b = audioBRef.current;
-          if (a) a.pause();
-          if (b) b.pause();
-          setIsPlaying(false);
-          setSleepMode("off");
-          showToast("⏰ 睡眠定時器已結束，已為您自動停止播放");
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [sleepMode, showToast]);
+    const checkNow = () => {
+      const cur = sleepStateRef.current;
+      if (cur.mode !== "timer") return;
+      const res = evaluateSleepTimerTick(cur, Date.now());
+      if (res.shouldStop) {
+        stopForSleepTimer("⏰ 睡眠定時器時間到，已停止播放並阻擋自動續播");
+      } else {
+        setSleepRemainingSec(res.remainingSec);
+      }
+    };
+
+    if (sleepState.mode === "timer") {
+      checkNow();
+    }
+
+    const timer = window.setInterval(checkNow, 500);
+    const onWake = () => {
+      if (document.visibilityState === "visible" && audioCtxRef.current?.state === "suspended") {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
+      checkNow();
+    };
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onWake);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onWake);
+    };
+  }, [sleepState.mode, sleepState.targetEndMs, stopForSleepTimer]);
 
   const startSleepTimer = useCallback(
     (minutes: number | "track" | "off") => {
       setSleepMenuOpen(false);
       if (minutes === "off") {
-        setSleepMode("off");
+        const next = cancelSleepTimer();
+        sleepStateRef.current = next;
+        setSleepState(next);
         setSleepRemainingSec(0);
         showToast("已取消睡眠定時器");
       } else if (minutes === "track") {
-        setSleepMode("track");
+        const next = armSleepAfterCurrentTrack();
+        sleepStateRef.current = next;
+        setSleepState(next);
         setSleepRemainingSec(0);
-        showToast("🌙 已設定：播完當前歌曲後自動停止");
+        showToast("🌙 已設定：播完當前歌曲後自動停止（已停用本首跨曲淡入淡出）");
       } else {
-        setSleepMode("timer");
-        setSleepRemainingSec(minutes * 60);
+        const now = Date.now();
+        const next = armSleepTimerMinutes(minutes, now);
+        sleepStateRef.current = next;
+        setSleepState(next);
+        setSleepRemainingSec(getSleepRemainingSeconds(next, now));
         showToast(`⏰ 睡眠定時器已啟動：${minutes} 分鐘後漸弱停止`);
       }
     },
     [showToast]
   );
+
+  const handleToggleDesktopLyrics = useCallback(async () => {
+    try {
+      const isOpen = await toggleDesktopLyrics();
+      setDesktopLyricsOpen(isOpen);
+      showToast(isOpen ? "已開啟桌面懸浮歌詞視窗" : "已關閉桌面懸浮歌詞視窗");
+    } catch (err) {
+      showToast(`切換桌面歌詞失敗: ${String(err)}`, true);
+    }
+  }, [showToast]);
+
+  const handleLastfmLogin = useCallback(async () => {
+    setLastfmAuthLoading(true);
+    try {
+      const res = await lastfmAuthenticate({
+        apiKey: lastfmApiKey,
+        apiSecret: lastfmApiSecret,
+        username: lastfmUsername,
+        password: lastfmPasswordInput,
+      });
+      setLastfmSessionKey(res.sessionKey);
+      setLastfmUsername(res.username);
+      setLastfmEnabled(true);
+      setLastfmPasswordInput("");
+      showToast(`已登入 Last.fm（${res.username}），密碼不會儲存在本機`);
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setLastfmAuthLoading(false);
+    }
+  }, [lastfmApiKey, lastfmApiSecret, lastfmPasswordInput, lastfmUsername, showToast]);
 
   const toggleMiniMode = useCallback(async () => {
     const next = !miniMode;
@@ -1153,9 +1518,11 @@ export default function App() {
         }
 
         if (autoPlayFirstNew) {
-          setTimeout(() => {
-            void playIndexRef.current(startNewIndex, false);
-          }, 0);
+          if (!shouldBlockAutoContinuation(sleepStateRef.current, Date.now())) {
+            setTimeout(() => {
+              void playIndexRef.current(startNewIndex, false, false, 0, false);
+            }, 0);
+          }
         } else {
           showToast(`✨ 已透過 YTMAPI 自動推薦加入 ${toAdd.length} 首相關歌曲`);
         }
@@ -1233,8 +1600,8 @@ export default function App() {
       setLyrics({
         videoId: track.videoId,
         syncedLines: [],
-        plainText: `本機無損音檔播放中\n曲目：${track.title}\n藝人：${track.artist}`,
-        source: "Local Lossless",
+        plainText: `本機音檔播放中\n曲目：${track.title}\n藝人：${track.artist}`,
+        source: "Local File",
         hasSynced: false,
       });
       setLyricsLoading(false);
@@ -1301,7 +1668,22 @@ export default function App() {
   }, []);
 
   const playQueueIndex = useCallback(
-    async (idx: number, useCrossfade = false, skipAutoRec = false, resumeSeekSec = 0) => {
+    async (
+      idx: number,
+      useCrossfade = false,
+      skipAutoRec = false,
+      resumeSeekSec = 0,
+      initiatedByUser = true
+    ) => {
+      if (!initiatedByUser && shouldBlockAutoContinuation(sleepStateRef.current, Date.now())) {
+        return;
+      }
+      if (initiatedByUser && sleepStateRef.current.stoppedBySleep) {
+        const unlocked = clearSleepStopLock(sleepStateRef.current);
+        sleepStateRef.current = unlocked;
+        setSleepState(unlocked);
+      }
+
       const targetQueue = queueRef.current;
       if (idx < 0 || idx >= targetQueue.length) return;
       const track = targetQueue[idx];
@@ -1321,9 +1703,12 @@ export default function App() {
       }
 
       const reqId = ++playRequestIdRef.current;
+      streamErrorRetryRef.current = -1;
       crossfadeTriggeredReqRef.current = -1;
       cacheTriggeredReqRef.current = -1;
       gaplessPreloadedReqRef.current = -1;
+      lastfmScrobbledReqRef.current = -1;
+      trackStartTimestampRef.current = Math.floor(Date.now() / 1000);
       restoredSeekSecRef.current = 0;
       currentIndexRef.current = idx;
       setCurrentIndex(idx);
@@ -1359,7 +1744,8 @@ export default function App() {
         autoRadioRef.current &&
         remaining <= 1 &&
         !track.localFileUrl &&
-        !track.localFilePath
+        !track.localFilePath &&
+        !shouldBlockAutoContinuation(sleepStateRef.current, Date.now())
       ) {
         void appendRecommendations(track.videoId, false);
       } else if (
@@ -1375,26 +1761,37 @@ export default function App() {
         if (track.localFileUrl || track.localFilePath) {
           playUrl = await resolveLocalTrackProxyUrl(track);
           if (playRequestIdRef.current !== reqId) return;
+          const ext = (track.localFilePath || track.album || "LOCAL").split(".").pop()?.toUpperCase() || "LOCAL";
+          const isLosslessExt = ["FLAC", "WAV", "ALAC", "AIFF"].includes(ext);
           setStreamInfo({
             videoId: track.videoId,
             proxyUrl: playUrl,
             directUrl: playUrl,
-            mimeType: "audio/flac",
-            acodec: track.album || "Local Lossless",
-            abr: "Native",
-            sampleRate: "48+ kHz",
-            bitDepth: "24/32-bit Lossless",
-            qualityLabel: track.localFilePath ? "本機無損庫" : "本機無損母帶",
+            mimeType: isLosslessExt ? "audio/flac" : "audio/mpeg",
+            acodec: ext,
+            abr: isLosslessExt ? "無損原始位元率" : "本機檔案",
+            sampleRate: "本機原檔",
+            bitDepth: isLosslessExt ? "本機無損音訊" : "本機音訊",
+            qualityLabel: isLosslessExt ? "本機無損音檔" : "本機音訊庫",
             engineUsed: track.localFilePath ? "local-proxy" : "local-file",
           });
         } else {
-          const info = await getStreamUrl(track.videoId, qualityRef.current);
+          const info = await getStreamUrl(track.videoId, qualityRef.current, false);
           if (playRequestIdRef.current !== reqId) return;
           setStreamInfo(info);
           playUrl = info.proxyUrl;
+          logAndroidDiagnostic(
+            "info",
+            `Stream resolved video=${track.videoId} codec=${info.acodec} abr=${info.abr} engine=${info.engineUsed}`
+          );
         }
 
-        ensureAudioGraph();
+        if (!initiatedByUser && shouldBlockAutoContinuation(sleepStateRef.current, Date.now())) {
+          setIsBuffering(false);
+          return;
+        }
+
+        await ensureAudioGraph();
 
         const preloaded = gaplessPreloadedUrlRef.current;
         const canUseGaplessDeck =
@@ -1432,7 +1829,6 @@ export default function App() {
         }
 
         activeDeckRef.current = incomingDeck;
-        setActiveDeck(incomingDeck);
 
         if (!canUseGaplessDeck || inAudio.src !== playUrl) {
           inAudio.src = playUrl;
@@ -1449,7 +1845,14 @@ export default function App() {
           inAudio.addEventListener("loadedmetadata", applySeek, { once: true });
         }
 
-        if (useCrossfade && audioCtxRef.current && outGain && inGain && incomingDeck !== outgoingDeck) {
+        if (
+          useCrossfade &&
+          audioCtxRef.current &&
+          audioGraphConnectedRef.current &&
+          outGain &&
+          inGain &&
+          incomingDeck !== outgoingDeck
+        ) {
           const fadeDur = Math.max(1.5, Math.min(12, crossfadeSecRef.current));
           const now = audioCtxRef.current.currentTime;
 
@@ -1461,16 +1864,7 @@ export default function App() {
           outGain.gain.setValueAtTime(outGain.gain.value || 1, now);
           outGain.gain.linearRampToValueAtTime(0.001, now + fadeDur);
 
-          // Dedicated DJ Bass-Swap dip without altering user's 10-band EQ
-          if (djBassSwapFilterRef.current) {
-            djBassSwapFilterRef.current.gain.setTargetAtTime(-4.5, now, 0.25);
-            djBassSwapFilterRef.current.gain.setTargetAtTime(0, now + fadeDur * 0.65, 0.35);
-          }
-
           setCrossfadeActive(true);
-          if (djEnabledRef.current) {
-            speakDjTransition(track);
-          }
 
           await inAudio.play();
           if (playRequestIdRef.current !== reqId) return;
@@ -1498,9 +1892,23 @@ export default function App() {
           syncOsMediaSession(track, true, inAudio.currentTime, inAudio.duration || track.durationSeconds);
         }
 
+        // Last.fm Now Playing
+        if (lastfmEnabled && lastfmApiKey && lastfmApiSecret && lastfmSessionKey) {
+          lastfmNowPlaying({
+            apiKey: lastfmApiKey,
+            apiSecret: lastfmApiSecret,
+            sessionKey: lastfmSessionKey,
+            artist: track.artist,
+            track: track.title,
+            album: track.album || null,
+            duration: track.durationSeconds > 0 ? track.durationSeconds : null,
+          }).catch(() => {});
+        }
+
         window.setTimeout(() => void refreshEngineStatus(), 4000);
       } catch (err) {
         if (playRequestIdRef.current !== reqId) return;
+        logAndroidDiagnostic("error", `playQueueIndex failed (${track.videoId}): ${String(err)}`);
         setIsBuffering(false);
         setIsPlaying(false);
         syncOsMediaSession(track, false, 0, track.durationSeconds);
@@ -1512,11 +1920,14 @@ export default function App() {
       cancelPendingCrossfade,
       ensureAudioGraph,
       getStandbyDeck,
+      lastfmApiKey,
+      lastfmApiSecret,
+      lastfmEnabled,
+      lastfmSessionKey,
       loadMetadataAndLyrics,
       refreshEngineStatus,
       resolveLocalTrackProxyUrl,
       showToast,
-      speakDjTransition,
       syncOsMediaSession,
     ]
   );
@@ -1791,6 +2202,111 @@ export default function App() {
     }
   }, [handleCreatePlaylist, importPlaylistUrl, showToast]);
 
+  const handleImportLocalPlaylistFile = useCallback(
+    async (files: FileList | null) => {
+      const file = files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const baseName = file.name.replace(/\.(json|m3u8?)$/i, "") || "匯入歌單";
+        const isJson = file.name.toLowerCase().endsWith(".json") || text.trim().startsWith("{") || text.trim().startsWith("[");
+        if (isJson) {
+          const parsed = JSON.parse(text) as
+            | CustomPlaylist
+            | { name?: string; tracks?: Track[] }
+            | Track[];
+          const rawTracks = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray(parsed.tracks)
+              ? parsed.tracks
+              : [];
+          const validTracks: Track[] = rawTracks
+            .filter((t) => t && typeof t.videoId === "string" && typeof t.title === "string")
+            .map((t) => ({
+              videoId: t.videoId,
+              title: t.title,
+              artist: t.artist || "未知藝人",
+              album: t.album || "",
+              durationText: t.durationText || "0:00",
+              durationSeconds: Number(t.durationSeconds) || 0,
+              thumbnailUrl: t.thumbnailUrl || "",
+              isAutoRecommended: false,
+              localFilePath: t.localFilePath ?? null,
+              replayGainDb: t.replayGainDb ?? null,
+              trackNumber: t.trackNumber ?? null,
+              year: t.year ?? null,
+            }));
+          if (validTracks.length === 0) {
+            showToast("JSON 檔案中沒有可匯入的曲目", true);
+            return;
+          }
+          const name = !Array.isArray(parsed) && parsed.name ? parsed.name : baseName;
+          handleCreatePlaylist(name, validTracks);
+          showToast(`✅ 已匯入 JSON 歌單「${name}」（${validTracks.length} 首）`);
+          return;
+        }
+
+        // Parse M3U / M3U8 playlist
+        const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const imported: Track[] = [];
+        let pendingMeta: { duration: number; artist: string; title: string } | null = null;
+        for (const line of lines) {
+          if (line.startsWith("#EXTINF:")) {
+            const rest = line.slice(8);
+            const commaIdx = rest.indexOf(",");
+            const durSec = commaIdx > 0 ? Math.max(0, Number.parseInt(rest.slice(0, commaIdx), 10) || 0) : 0;
+            const label = commaIdx >= 0 ? rest.slice(commaIdx + 1).trim() : "";
+            const sepIdx = label.indexOf(" - ");
+            pendingMeta = {
+              duration: durSec,
+              artist: sepIdx > 0 ? label.slice(0, sepIdx).trim() : "匯入曲目",
+              title: sepIdx > 0 ? label.slice(sepIdx + 3).trim() : label || "未命名曲目",
+            };
+          } else if (!line.startsWith("#")) {
+            const ytMatch = /(?:v=|youtu\.be\/)([A-Za-z0-9_-]{11})/.exec(line);
+            const meta = pendingMeta;
+            pendingMeta = null;
+            if (ytMatch) {
+              const vid = ytMatch[1];
+              imported.push({
+                videoId: vid,
+                title: meta?.title || vid,
+                artist: meta?.artist || "YouTube Music",
+                album: "",
+                durationText: meta?.duration ? formatTime(meta.duration) : "0:00",
+                durationSeconds: meta?.duration || 0,
+                thumbnailUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+                isAutoRecommended: false,
+              });
+            } else {
+              const fileName = line.split(/[\\/]/).pop() || line;
+              imported.push({
+                videoId: `local-m3u-${Date.now()}-${imported.length}`,
+                title: meta?.title || fileName.replace(/\.[^.]+$/, ""),
+                artist: meta?.artist || "本機檔案",
+                album: "M3U 匯入",
+                durationText: meta?.duration ? formatTime(meta.duration) : "Local",
+                durationSeconds: meta?.duration || 0,
+                thumbnailUrl: "",
+                isAutoRecommended: false,
+                localFilePath: line,
+              });
+            }
+          }
+        }
+        if (imported.length === 0) {
+          showToast("M3U 檔案中沒有可匯入的曲目", true);
+          return;
+        }
+        handleCreatePlaylist(baseName, imported);
+        showToast(`✅ 已匯入 M3U 歌單「${baseName}」（${imported.length} 首）`);
+      } catch (err) {
+        showToast(`匯入歌單檔案失敗: ${String(err)}`, true);
+      }
+    },
+    [handleCreatePlaylist, showToast]
+  );
+
   const handleScanLocalLibrary = useCallback(
     async (customPath?: string) => {
       setScanningLocal(true);
@@ -1800,7 +2316,8 @@ export default function App() {
         );
         setLocalFolderPath(resolvedPath);
         setLocalTracks(tracks);
-        showToast(`🎵 掃描完成：在「${resolvedPath}」找到 ${tracks.length} 首本機無損/音訊檔`);
+        setSelectedLocalAlbum(null);
+        showToast(`🎵 掃描完成：在「${resolvedPath}」找到 ${tracks.length} 首本機音檔`);
       } catch (err) {
         showToast(`掃描本機音樂資料夾失敗: ${String(err)}`, true);
       } finally {
@@ -1840,7 +2357,12 @@ export default function App() {
   );
 
   const handleNext = useCallback(
-    async (allowCrossfade = false) => {
+    async (allowCrossfade = false, initiatedByUser = true) => {
+      if (!initiatedByUser && shouldBlockAutoContinuation(sleepStateRef.current, Date.now())) {
+        setIsPlaying(false);
+        return;
+      }
+
       const q = queueRef.current;
       const cur = currentIndexRef.current;
       if (q.length === 0) return;
@@ -1850,12 +2372,12 @@ export default function App() {
         if (rand === cur) {
           rand = (cur + 1) % q.length;
         }
-        await playQueueIndex(rand, allowCrossfade);
+        await playQueueIndex(rand, allowCrossfade, false, 0, initiatedByUser);
         return;
       }
 
       if (cur + 1 < q.length) {
-        await playQueueIndex(cur + 1, allowCrossfade);
+        await playQueueIndex(cur + 1, allowCrossfade, false, 0, initiatedByUser);
         return;
       }
 
@@ -1864,7 +2386,8 @@ export default function App() {
         cur >= 0 &&
         q[cur] &&
         !q[cur].localFileUrl &&
-        !q[cur].localFilePath
+        !q[cur].localFilePath &&
+        (initiatedByUser || !shouldBlockAutoContinuation(sleepStateRef.current, Date.now()))
       ) {
         showToast("佇列已播完，正在為您自動推薦相關音樂...");
         const added = await appendRecommendations(q[cur].videoId, true);
@@ -1872,7 +2395,7 @@ export default function App() {
       }
 
       if (repeatModeRef.current === "all") {
-        await playQueueIndex(0, allowCrossfade);
+        await playQueueIndex(0, allowCrossfade, false, 0, initiatedByUser);
       } else {
         setIsPlaying(false);
         if (cur >= 0 && q[cur]) {
@@ -1902,9 +2425,9 @@ export default function App() {
     const cur = currentIndexRef.current;
     if (q.length === 0) return;
     if (cur > 0) {
-      void playQueueIndex(cur - 1, false);
+      void playQueueIndex(cur - 1, false, false, 0, true);
     } else if (repeatModeRef.current === "all") {
-      void playQueueIndex(q.length - 1, false);
+      void playQueueIndex(q.length - 1, false, false, 0, true);
     }
   }, [currentTrack, getActiveAudio, playQueueIndex, syncOsMediaSession]);
 
@@ -1913,19 +2436,24 @@ export default function App() {
     if (!audio) return;
     if (!currentTrack) {
       if (queueRef.current.length > 0) {
-        await playQueueIndex(0, false);
+        await playQueueIndex(0, false, false, 0, true);
       }
       return;
     }
     if (!audio.src || audio.src === window.location.href) {
       if (currentIndexRef.current >= 0) {
         const resumePos = restoredSeekSecRef.current > 0 ? restoredSeekSecRef.current : 0;
-        await playQueueIndex(currentIndexRef.current, false, true, resumePos);
+        await playQueueIndex(currentIndexRef.current, false, true, resumePos, true);
       }
       return;
     }
     if (audio.paused) {
-      ensureAudioGraph();
+      if (sleepStateRef.current.stoppedBySleep) {
+        const unlocked = clearSleepStopLock(sleepStateRef.current);
+        sleepStateRef.current = unlocked;
+        setSleepState(unlocked);
+      }
+      await ensureAudioGraph();
       try {
         await audio.play();
         setIsPlaying(true);
@@ -1935,8 +2463,8 @@ export default function App() {
           audio.currentTime,
           audio.duration || currentTrack.durationSeconds
         );
-      } catch {
-        // ignore
+      } catch (err) {
+        logAndroidDiagnostic("warn", `togglePlayPause audio.play failed: ${String(err)}`);
       }
     } else {
       audio.pause();
@@ -2000,10 +2528,10 @@ export default function App() {
           .catch(() => {});
       }
 
-      if (sleepModeRef.current === "track") {
-        setIsPlaying(false);
-        setSleepMode("off");
-        showToast("🌙 已播完當前歌曲並為您停止播放");
+      // Check Sleep Timer FIRST (overrides repeat-one, auto-next, and auto-radio)
+      const sleepEndEval = evaluateSleepOnTrackEnd(sleepStateRef.current, Date.now());
+      if (sleepEndEval.shouldStop) {
+        stopForSleepTimer("🌙 已播完當前歌曲並為您停止播放");
         return;
       }
 
@@ -2024,12 +2552,13 @@ export default function App() {
         }
         return;
       }
-      await handleNext(false);
+      await handleNext(false, false);
     },
-    [getActiveAudio, handleNext, refreshEngineStatus, showToast, syncOsMediaSession]
+    [getActiveAudio, handleNext, refreshEngineStatus, stopForSleepTimer, syncOsMediaSession]
   );
 
   const maybePreloadGaplessNext = useCallback(async () => {
+    if (shouldBlockAutoContinuation(sleepStateRef.current, Date.now())) return;
     if (gaplessPreloadedReqRef.current === playRequestIdRef.current) return;
     const q = queueRef.current;
     const idx = currentIndexRef.current;
@@ -2046,7 +2575,7 @@ export default function App() {
       const url =
         upcoming.localFileUrl || upcoming.localFilePath
           ? await resolveLocalTrackProxyUrl(upcoming)
-          : (await getStreamUrl(upcoming.videoId, qualityRef.current)).proxyUrl;
+          : (await getStreamUrl(upcoming.videoId, qualityRef.current, false)).proxyUrl;
 
       if (!url || playRequestIdRef.current !== capturedReq) return;
       const standbyDeck = getStandbyDeck();
@@ -2067,12 +2596,48 @@ export default function App() {
   const handleTimeUpdateForDeck = useCallback(
     (deck: "A" | "B", audioEl: HTMLAudioElement) => {
       if (deck !== activeDeckRef.current) return;
+      const nowMs = Date.now();
+
+      // Re-check timestamp-based sleep timer on every timeupdate tick too
+      if (sleepStateRef.current.mode === "timer") {
+        const tick = evaluateSleepTimerTick(sleepStateRef.current, nowMs);
+        if (tick.shouldStop) {
+          stopForSleepTimer("⏰ 睡眠定時器時間到，已停止播放並阻擋自動續播");
+          return;
+        }
+      }
+
       const curTime = audioEl.currentTime;
       const dur = audioEl.duration;
       setCurrentTime(curTime);
       maybeTriggerCacheForAudio(deck, audioEl);
 
-      const nowMs = Date.now();
+      // Last.fm Scrobble trigger (tracks >= 30s, played >= min(240s, 50% duration))
+      if (
+        lastfmEnabled &&
+        lastfmApiKey &&
+        lastfmApiSecret &&
+        lastfmSessionKey &&
+        lastfmScrobbledReqRef.current !== playRequestIdRef.current &&
+        Number.isFinite(dur) &&
+        dur >= 30 &&
+        curTime >= Math.min(240, dur * 0.5)
+      ) {
+        const track = queueRef.current[currentIndexRef.current];
+        if (track) {
+          lastfmScrobbledReqRef.current = playRequestIdRef.current;
+          lastfmScrobble({
+            apiKey: lastfmApiKey,
+            apiSecret: lastfmApiSecret,
+            sessionKey: lastfmSessionKey,
+            artist: track.artist,
+            track: track.title,
+            album: track.album || null,
+            timestamp: trackStartTimestampRef.current || Math.floor(nowMs / 1000),
+          }).catch(() => {});
+        }
+      }
+
       if (nowMs - lastSmtcSyncAtRef.current >= 4000) {
         lastSmtcSyncAtRef.current = nowMs;
         const track = queueRef.current[currentIndexRef.current];
@@ -2086,9 +2651,12 @@ export default function App() {
         }
       }
 
-      const effectiveFade = djEnabledRef.current
-        ? Math.max(3, crossfadeSecRef.current)
-        : crossfadeSecRef.current;
+      // Block gapless preload & crossfade whenever sleep timer is armed for end-of-track or expired
+      if (shouldBlockAutoContinuation(sleepStateRef.current, nowMs)) {
+        return;
+      }
+
+      const effectiveFade = crossfadeSecRef.current;
 
       if (effectiveFade === 0 && Number.isFinite(dur) && dur > 8 && dur - curTime <= 10) {
         void maybePreloadGaplessNext();
@@ -2110,66 +2678,23 @@ export default function App() {
           const idx = currentIndexRef.current;
           if (idx + 1 < q.length) {
             crossfadeTriggeredReqRef.current = playRequestIdRef.current;
-            void playQueueIndex(idx + 1, true);
+            void playQueueIndex(idx + 1, true, false, 0, false);
           }
         }
       }
     },
-    [maybePreloadGaplessNext, maybeTriggerCacheForAudio, playQueueIndex, syncOsMediaSession]
+    [
+      lastfmApiKey,
+      lastfmApiSecret,
+      lastfmEnabled,
+      lastfmSessionKey,
+      maybePreloadGaplessNext,
+      maybeTriggerCacheForAudio,
+      playQueueIndex,
+      stopForSleepTimer,
+      syncOsMediaSession,
+    ]
   );
-
-  const startDjVibe = useCallback(
-    async (vibe: DjVibeOption) => {
-      setDjVibe(vibe.id);
-      setDjEnabled(true);
-      setAutoRadio(true);
-      if (crossfadeSecRef.current === 0) {
-        setCrossfadeSec(5);
-      }
-      setDjLoading(true);
-      try {
-        const tracks = await searchMusic(vibe.query, "songs");
-        if (tracks.length === 0) {
-          showToast("暫時找不到此 DJ 風格曲目", true);
-          return;
-        }
-        const shuffled = [...tracks].sort(() => Math.random() - 0.5);
-        const seed = shuffled[0];
-        let recs: Track[] = [];
-        if (seed && !seed.localFileUrl) {
-          recs = await getRecommendations(seed.videoId).catch(() => []);
-        }
-        const seen = new Set<string>([seed.videoId]);
-        const merged: Track[] = [seed];
-        for (const t of [...recs, ...shuffled.slice(1)]) {
-          if (!seen.has(t.videoId)) {
-            seen.add(t.videoId);
-            merged.push(t);
-          }
-        }
-        const djQueue = merged.map((t) => ({ ...t, isAutoRecommended: true }));
-        queueRef.current = djQueue;
-        setQueue(djQueue);
-        speakDjTransition(djQueue[0], vibe.label);
-        await playQueueIndex(0, isPlaying, true);
-      } catch (err) {
-        showToast(`啟動 AI DJ Mix 失敗: ${String(err)}`, true);
-      } finally {
-        setDjLoading(false);
-      }
-    },
-    [isPlaying, playQueueIndex, showToast, speakDjTransition]
-  );
-
-  const handleToggleDj = useCallback(() => {
-    if (djEnabled) {
-      setDjEnabled(false);
-      showToast("已關閉 AI DJ Mix 自動混音");
-    } else {
-      const vibe = DJ_VIBES.find((v) => v.id === djVibe) ?? DJ_VIBES[0];
-      void startDjVibe(vibe);
-    }
-  }, [djEnabled, djVibe, showToast, startDjVibe]);
 
   const handleImportLocalLossless = useCallback(
     (files: FileList | null) => {
@@ -2314,7 +2839,7 @@ export default function App() {
         }
         if (e.code === "ArrowRight") {
           e.preventDefault();
-          void handleNextRef.current(djEnabledRef.current || crossfadeSecRef.current > 0);
+          void handleNextRef.current(crossfadeSecRef.current > 0);
           return;
         }
         if (e.code === "ArrowLeft") {
@@ -2400,7 +2925,7 @@ export default function App() {
           } else if (action === "toggle") {
             void togglePlayPauseRef.current();
           } else if (action === "next") {
-            void handleNextRef.current(djEnabledRef.current || crossfadeSecRef.current > 0);
+            void handleNextRef.current(crossfadeSecRef.current > 0);
           } else if (action === "prev") {
             handlePrevRef.current();
           }
@@ -2444,7 +2969,7 @@ export default function App() {
       } else if (action === "toggle") {
         void togglePlayPauseRef.current();
       } else if (action === "next") {
-        void handleNextRef.current(djEnabledRef.current || crossfadeSecRef.current > 0);
+        void handleNextRef.current(crossfadeSecRef.current > 0);
       } else if (action === "prev") {
         handlePrevRef.current();
       } else if (action === "seek" && typeof value === "number" && Number.isFinite(value)) {
@@ -2493,17 +3018,63 @@ export default function App() {
     return active;
   }, [currentTime, lyrics, lyricsOffset]);
 
+  const currentLyricText = useMemo(() => {
+    if (lyrics?.hasSynced && activeLyricIndex >= 0 && lyrics.syncedLines[activeLyricIndex]) {
+      return lyrics.syncedLines[activeLyricIndex].text;
+    }
+    return "";
+  }, [activeLyricIndex, lyrics]);
+
+  const nextLyricText = useMemo(() => {
+    if (lyrics?.hasSynced && activeLyricIndex >= 0 && lyrics.syncedLines[activeLyricIndex + 1]) {
+      return lyrics.syncedLines[activeLyricIndex + 1].text;
+    }
+    return "";
+  }, [activeLyricIndex, lyrics]);
+
   useEffect(() => {
     if (activeLyricIndex < 0) return;
     if (navTab === "lyrics") {
       lyricsMainActiveRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-    if (sidePanelOpen && sideTab === "lyrics") {
-      lyricsSideActiveRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }, [activeLyricIndex, navTab, sidePanelOpen, sideTab]);
+  }, [activeLyricIndex, navTab]);
 
-  // Derived collections for Home Jump Back In, Search highlights, Playlists, and Sound Capsule
+  // Sync Desktop Floating Lyrics overlay window
+  useEffect(() => {
+    if (!desktopLyricsOpen) return;
+    syncDesktopLyrics({
+      title: currentTrack?.title || "AetherMusic",
+      artist: currentTrack?.artist || "",
+      line: currentLyricText || (currentTrack ? `♪ ${currentTrack.title}` : "尚未播放曲目"),
+      nextLine: nextLyricText,
+      isPlaying,
+    }).catch(() => {});
+  }, [currentLyricText, currentTrack, desktopLyricsOpen, isPlaying, nextLyricText]);
+
+  // Sync Discord Rich Presence (Desktop IPC, throttled graceful no-op)
+  useEffect(() => {
+    if (!discordRpcEnabled || !discordClientId.trim()) {
+      return;
+    }
+    if (!currentTrack) {
+      discordClearPresence(discordClientId).catch(() => {});
+      return;
+    }
+    const now = Date.now();
+    if (now - lastDiscordSyncAtRef.current < 1500) return;
+    lastDiscordSyncAtRef.current = now;
+    discordUpdatePresence({
+      clientId: discordClientId,
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      album: currentTrack.album || null,
+      isPlaying,
+      positionSec: currentTime,
+      durationSec: duration || currentTrack.durationSeconds || 0,
+    }).catch(() => {});
+  }, [currentTrack, discordClientId, discordRpcEnabled, isPlaying, duration]);
+
+  // Derived collections for Home Jump Back In, Search highlights, Playlists, Local Album Wall, and Sound Capsule
   const jumpBackInTracks = useMemo(() => {
     const merged: Track[] = [];
     const seen = new Set<string>();
@@ -2565,6 +3136,57 @@ export default function App() {
     }
     return list;
   }, [activePlaylist, playlistFilter, playlistSort]);
+
+  const localFilteredTracks = useMemo(() => {
+    const kw = localSearchQuery.trim().toLowerCase();
+    if (!kw) return localTracks;
+    return localTracks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(kw) ||
+        t.artist.toLowerCase().includes(kw) ||
+        t.album.toLowerCase().includes(kw)
+    );
+  }, [localSearchQuery, localTracks]);
+
+  const localAlbums = useMemo(() => {
+    const map = new Map<
+      string,
+      { name: string; artist: string; year: string | null; cover: string; tracks: Track[] }
+    >();
+    for (const t of localFilteredTracks) {
+      const albumKey = (t.album || "未分類專輯").trim();
+      const existing = map.get(albumKey);
+      if (existing) {
+        existing.tracks.push(t);
+        if (!existing.cover && t.thumbnailUrl) existing.cover = t.thumbnailUrl;
+        if (!existing.year && t.year) existing.year = t.year;
+      } else {
+        map.set(albumKey, {
+          name: albumKey,
+          artist: t.artist || "未知藝人",
+          year: t.year ?? null,
+          cover: t.thumbnailUrl || "",
+          tracks: [t],
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [localFilteredTracks]);
+
+  const localArtists = useMemo(() => {
+    const map = new Map<string, { name: string; cover: string; tracks: Track[] }>();
+    for (const t of localFilteredTracks) {
+      const key = (t.artist || "未知藝人").trim();
+      const existing = map.get(key);
+      if (existing) {
+        existing.tracks.push(t);
+        if (!existing.cover && t.thumbnailUrl) existing.cover = t.thumbnailUrl;
+      } else {
+        map.set(key, { name: key, cover: t.thumbnailUrl || "", tracks: [t] });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [localFilteredTracks]);
 
   const soundCapsuleData = useMemo(() => {
     const trackLookup = new Map<string, Track>();
@@ -2636,23 +3258,53 @@ export default function App() {
     },
     onEnded: () => void handleTrackEnded(deck),
     onError: (e: React.SyntheticEvent<HTMLAudioElement>) => {
+      if (activeDeckRef.current !== deck) return;
       const el = e.currentTarget;
+      const mediaErr = el.error;
+      const track = queueRef.current[currentIndexRef.current];
+      const reqId = playRequestIdRef.current;
+
+      logAndroidDiagnostic(
+        "error",
+        `Audio deck ${deck} MediaError code=${mediaErr?.code ?? "unknown"} msg=${mediaErr?.message ?? ""} src=${el.src.slice(0, 80)}`
+      );
+
+      // Retry ONCE by forcing fresh InnerTube/yt-dlp extraction through the local CORS/Range proxy
+      // (Never fall back to CORS-blocked directUrl which fails with crossOrigin="anonymous")
       if (
-        activeDeckRef.current === deck &&
-        streamInfo?.directUrl &&
-        el.src !== streamInfo.directUrl &&
-        !el.src.startsWith("blob:")
+        track &&
+        !track.localFileUrl &&
+        !track.localFilePath &&
+        !track.videoId.startsWith("local-") &&
+        streamErrorRetryRef.current !== reqId
       ) {
-        el.src = streamInfo.directUrl;
-        void el.play().catch(() => {
-          setIsBuffering(false);
-          setIsPlaying(false);
-        });
+        streamErrorRetryRef.current = reqId;
+        setIsBuffering(true);
+        logAndroidDiagnostic("info", `Retrying stream extraction with forceRefresh for ${track.videoId}`);
+        void getStreamUrl(track.videoId, qualityRef.current, true)
+          .then(async (freshInfo) => {
+            if (playRequestIdRef.current !== reqId) return;
+            setStreamInfo(freshInfo);
+            await ensureAudioGraph();
+            el.src = freshInfo.proxyUrl;
+            await el.play();
+            setIsPlaying(true);
+            setIsBuffering(false);
+          })
+          .catch((retryErr) => {
+            if (playRequestIdRef.current !== reqId) return;
+            logAndroidDiagnostic("error", `Stream retry failed (${track.videoId}): ${String(retryErr)}`);
+            setIsBuffering(false);
+            setIsPlaying(false);
+            showToast(`串流播放失敗，請稍後重試 (${track.title})`, true);
+          });
         return;
       }
-      if (activeDeckRef.current === deck) {
-        setIsBuffering(false);
-        setIsPlaying(false);
+
+      setIsBuffering(false);
+      setIsPlaying(false);
+      if (track) {
+        showToast(`音訊載入失敗 (${track.title})`, true);
       }
     },
   });
@@ -2661,7 +3313,7 @@ export default function App() {
     <div className="app-shell" data-glass={glassMode}>
       {showSplash && !miniMode && <StartupSplash onFinish={() => setShowSplash(false)} />}
 
-      {/* Dual-Deck Audio Elements (always mounted even in Mini Player mode) */}
+      {/* Dual-Deck Audio Elements (internal crossfade/gapless engine; always mounted) */}
       <audio
         ref={audioARef}
         crossOrigin="anonymous"
@@ -2727,7 +3379,7 @@ export default function App() {
 
           <div className="mini-player-controls">
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              v{appVersion} · Deck {activeDeck}
+              v{appVersion}
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <button type="button" className="ctrl-btn" onClick={handlePrev} disabled={!currentTrack}>
@@ -2744,7 +3396,7 @@ export default function App() {
               <button
                 type="button"
                 className="ctrl-btn"
-                onClick={() => void handleNext(djEnabled || crossfadeSec > 0)}
+                onClick={() => void handleNext(crossfadeSec > 0)}
                 disabled={!currentTrack}
               >
                 <SkipForward size={16} fill="currentColor" />
@@ -2775,12 +3427,12 @@ export default function App() {
                   </div>
                   <div className="brand-title-group">
                     <div className="brand-name truncate">AetherMusic</div>
-                    <div className="brand-sub truncate">Pure Direct · AI DJ · Cross-Platform</div>
+                    <div className="brand-sub truncate">跨平臺音樂播放器</div>
                   </div>
                 </div>
 
                 <nav className="nav-section">
-                  <div className="nav-section-label">探索與混音</div>
+                  <div className="nav-section-label">探索與播放</div>
                   <button
                     type="button"
                     className={`nav-item ${navTab === "home" ? "active" : ""}`}
@@ -2799,14 +3451,11 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    className={`nav-item ${navTab === "dj" ? "active" : ""}`}
-                    onClick={() => setNavTab("dj")}
+                    className={`nav-item ${navTab === "eq" ? "active" : ""}`}
+                    onClick={() => setNavTab("eq")}
                   >
-                    <Radio size={17} />
-                    <span className="truncate">AI DJ Mix</span>
-                    <span className={`nav-badge ${djEnabled ? "dj" : ""}`}>
-                      {djEnabled ? "LIVE" : "DJ"}
-                    </span>
+                    <Sliders size={17} />
+                    <span className="truncate">音效控制</span>
                   </button>
                   <button
                     type="button"
@@ -2815,7 +3464,6 @@ export default function App() {
                   >
                     <Mic2 size={17} />
                     <span className="truncate">動態歌詞</span>
-                    {lyrics?.hasSynced && <span className="nav-badge">SYNC</span>}
                   </button>
                 </nav>
 
@@ -2828,7 +3476,6 @@ export default function App() {
                   >
                     <ListMusic size={17} />
                     <span className="truncate">播放佇列</span>
-                    <span className="nav-badge tabular-nums">{queue.length}</span>
                   </button>
                   <button
                     type="button"
@@ -2836,8 +3483,7 @@ export default function App() {
                     onClick={() => setNavTab("library")}
                   >
                     <Library size={17} />
-                    <span className="truncate">收藏與紀錄</span>
-                    <span className="nav-badge tabular-nums">{favorites.length}</span>
+                    <span className="truncate">媒體庫</span>
                   </button>
                   <button
                     type="button"
@@ -2845,7 +3491,7 @@ export default function App() {
                     onClick={() => setNavTab("settings")}
                   >
                     <Settings size={17} />
-                    <span className="truncate">音質・更新・授權</span>
+                    <span className="truncate">設定與更新</span>
                     {(updateStatus?.appUpdateAvailable || updateStatus?.ytdlpUpdateAvailable) && (
                       <span className="nav-badge dj">NEW</span>
                     )}
@@ -2876,9 +3522,7 @@ export default function App() {
                     </span>
                   </div>
                   <div className="status-row" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                    <span className="tabular-nums">
-                      v{appVersion} · Deck {activeDeck}
-                    </span>
+                    <span className="tabular-nums">v{appVersion}</span>
                     <span className="tabular-nums">
                       {engineStatus?.proxyPort ? `:${engineStatus.proxyPort}` : ""}
                     </span>
@@ -2928,13 +3572,13 @@ export default function App() {
                       setAudioQuality(next);
                       showToast(
                         next === "lossless"
-                          ? "已切換為最高音質串流 (Pure Direct)"
+                          ? "已切換為最高串流位元率（Opus / AAC）"
                           : next === "high"
-                            ? "已切換為極高音質模式 (AAC/M4A)"
+                            ? "已切換為高音質串流（AAC / M4A）"
                             : "已切換為標準省流模式"
                       );
                     }}
-                    title="切換音質檔位 (最高音質 / 極高 / 標準)"
+                    title="切換串流音質檔位（最高位元率 / 高音質 / 標準省流）"
                   >
                     <Sparkles size={13} />
                     <span>
@@ -2998,31 +3642,24 @@ export default function App() {
                       <div style={{ minWidth: 0 }}>
                         <div className="hero-eyebrow">
                           <Compass size={14} />
-                          <span>PURE DIRECT 無壓縮直通 × 10-BAND EQ × AI DJ MIX · v{appVersion}</span>
+                          <span>跨平臺串流 · AutoEq 參數 EQ · 無縫切換 · v{appVersion}</span>
                         </div>
                         <h1 className="hero-title truncate">
-                          {currentTrack ? `正在聆聽：${currentTrack.title}` : "探索無界雲端音樂"}
+                          {currentTrack ? `正在聆聽：${currentTrack.title}` : "探索無界音樂空間"}
                         </h1>
                         <p className="hero-desc">
                           {currentTrack
-                            ? `${currentTrack.artist}${streamInfo ? ` · ${streamInfo.qualityLabel} (${streamInfo.acodec})` : ""}`
-                            : "支援 yt-dlp + 純 Rust InnerTube 跨平臺串流、無縫 Gapless/Crossfade 混音、10 段 EQ 與動態頻譜。"}
+                            ? `${currentTrack.artist}${streamInfo ? ` · ${streamInfo.acodec.toUpperCase()} · ${streamInfo.abr} · ${streamInfo.sampleRate}` : ""}`
+                            : "支援 yt-dlp + 純 Rust InnerTube 雲端串流、本機無損音樂庫專輯牆、AutoEq 參數 EQ、ReplayGain 與同步歌詞。"}
                         </p>
                         <div className="hero-actions">
                           <button
                             type="button"
                             className="primary-btn"
-                            onClick={() => {
-                              if (!djEnabled) {
-                                setNavTab("dj");
-                                handleToggleDj();
-                              } else {
-                                setNavTab("dj");
-                              }
-                            }}
+                            onClick={() => setNavTab("eq")}
                           >
-                            <Radio size={15} />
-                            {djEnabled ? "前往 AI DJ 混音台" : "啟動 AI DJ 連播"}
+                            <Sliders size={15} />
+                            音效與參數 EQ
                           </button>
                           {currentTrack ? (
                             <button
@@ -3031,7 +3668,7 @@ export default function App() {
                               onClick={() => setNavTab("lyrics")}
                             >
                               <Mic2 size={15} />
-                              動態歌詞與頻譜
+                              沉浸動態歌詞
                             </button>
                           ) : (
                             <button
@@ -3607,56 +4244,34 @@ export default function App() {
                   </div>
                 )}
 
-                {/* SPOTIFY-STYLE AI DJ MIX VIEW */}
-                {navTab === "dj" && (
-                  <DjMixConsole
+                {/* AUDIO STUDIO (10-Band EQ + AutoEq Parametric EQ + ReplayGain + Crossfade) */}
+                {navTab === "eq" && (
+                  <AudioStudioPanel
                     currentTrack={currentTrack}
-                    nextTrack={nextTrack}
+                    streamInfo={streamInfo}
                     isPlaying={isPlaying}
-                    analyser={analyser}
-                    djEnabled={djEnabled}
-                    djVibe={djVibe}
-                    djLoading={djLoading}
-                    djComment={djComment}
-                    djVoiceEnabled={djVoiceEnabled}
                     crossfadeSec={crossfadeSec}
-                    crossfadeActive={crossfadeActive}
+                    onCrossfadeChange={setCrossfadeSec}
                     eq={eq}
-                    loudnessNorm={loudnessNorm}
+                    onEqPresetChange={handleEqPresetChange}
+                    onEqBandChange={handleEqBandChange}
+                    onEqReset={handleEqReset}
+                    onParametricEqChange={handleParametricEqChange}
+                    replayGainMode={replayGainMode}
+                    replayGainPreampDb={replayGainPreampDb}
+                    appliedReplayGainDb={replayGainResult.appliedDb}
+                    appliedReplayGainSource={replayGainResult.source}
+                    onReplayGainModeChange={setReplayGainMode}
+                    onReplayGainPreampChange={setReplayGainPreampDb}
+                    analyser={analyser}
                     visualizerStyle={visualizerStyle}
-                    onToggleDj={handleToggleDj}
-                    onSelectVibe={(v) => void startDjVibe(v)}
-                    onToggleDjVoice={() => setDjVoiceEnabled((v) => !v)}
-                    onChangeCrossfadeSec={setCrossfadeSec}
-                    onChangeEq={setEq}
-                    onSaveCustomEq={() => {
-                      const currentBands = resolveEqBands(eq);
-                      setEq((prev) => ({
-                        ...prev,
-                        preset: "custom",
-                        bands: [...currentBands],
-                        customBands: [...currentBands],
-                      }));
-                      showToast("✅ 已儲存自訂 10 段式 EQ 曲線");
-                    }}
-                    onToggleLoudnessNorm={() => {
-                      const next = !loudnessNorm;
-                      setLoudnessNorm(next);
-                      showToast(next ? "已開啟音量標準化平衡" : "已關閉音量標準化");
-                    }}
-                    onChangeVisualizerStyle={setVisualizerStyle}
-                    onSpeakNow={() => {
-                      if (currentTrack) {
-                        const vibeLabel = DJ_VIBES.find((v) => v.id === djVibe)?.label;
-                        speakDjTransition(currentTrack, vibeLabel);
-                      }
-                    }}
-                    onTriggerCrossfadeNext={() => void handleNext(true)}
-                    onImportLocalLossless={handleImportLocalLossless}
+                    onVisualizerStyleChange={setVisualizerStyle}
+                    onImportLocalFiles={handleImportLocalLossless}
+                    onNotify={(msg) => showToast(msg)}
                   />
                 )}
 
-                {/* IMMERSIVE LYRICS VIEW */}
+                {/* IMMERSIVE LYRICS VIEW (Single Deduplicated Lyrics Stage) */}
                 {navTab === "lyrics" && (
                   <div className="lyrics-stage">
                     <div className="lyrics-left-col">
@@ -3757,13 +4372,24 @@ export default function App() {
                       <div className="lyrics-right-header">
                         <span>
                           {lyrics?.hasSynced
-                            ? "時間軸同步歌詞 (點擊任一句即可跳轉時間)"
+                            ? "時間軸同步歌詞（點擊任一句即可跳轉）"
                             : "動態歌詞"}
                         </span>
-                        <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                          {lyrics?.source && lyrics.source !== "None" ? lyrics.source : ""}
-                          {lyricsLoading && <Loader2 size={14} className="spin" style={{ marginLeft: 6 }} />}
-                        </span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <button
+                            type="button"
+                            className={`chip-btn desktop-only ${desktopLyricsOpen ? "active" : ""}`}
+                            onClick={() => void handleToggleDesktopLyrics()}
+                            title="開啟或關閉置頂桌面懸浮歌詞視窗"
+                          >
+                            <PictureInPicture2 size={13} />
+                            桌面歌詞
+                          </button>
+                          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                            {lyrics?.source && lyrics.source !== "None" ? lyrics.source : ""}
+                            {lyricsLoading && <Loader2 size={14} className="spin" style={{ marginLeft: 6 }} />}
+                          </span>
+                        </div>
                       </div>
 
                       <div className="lyrics-scroll-container">
@@ -4051,10 +4677,34 @@ export default function App() {
                             </button>
                           </div>
 
+                          <label
+                            className="secondary-btn"
+                            style={{
+                              width: "100%",
+                              justifyContent: "center",
+                              padding: "7px 10px",
+                              fontSize: 12,
+                              cursor: "pointer",
+                            }}
+                            title="從本機匯入 JSON 或 M3U / M3U8 歌單備份檔"
+                          >
+                            <Upload size={13} />
+                            匯入本機 JSON / M3U 歌單檔
+                            <input
+                              type="file"
+                              accept=".json,.m3u,.m3u8,application/json,audio/x-mpegurl"
+                              style={{ display: "none" }}
+                              onChange={(e) => {
+                                void handleImportLocalPlaylistFile(e.target.files);
+                                e.target.value = "";
+                              }}
+                            />
+                          </label>
+
                           <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
                             {playlists.length === 0 ? (
                               <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "8px 2px" }}>
-                                尚未建立任何個人歌單，可在上方新建或匯入 YouTube 歌單。
+                                尚未建立任何個人歌單，可在上方新建、匯入 YouTube 歌單或上傳 JSON / M3U 檔。
                               </div>
                             ) : (
                               playlists.map((pl) => (
@@ -4373,9 +5023,9 @@ export default function App() {
                         <section className="panel-card">
                           <div className="section-header" style={{ marginBottom: 4 }}>
                             <div>
-                              <h2 className="section-title">本機無損音樂庫掃描 (Local Files)</h2>
+                              <h2 className="section-title">本機音樂庫與專輯牆</h2>
                               <p className="section-sub">
-                                自動解析 FLAC / WAV / MP3 / M4A / OGG 的 ID3 / Vorbis / MP4 標籤與內嵌封面
+                                自動遞迴掃描（深度 6 層、上限 2000 首），解析 ID3 / FLAC Vorbis / MP4 標籤、ReplayGain、內嵌與資料夾封面
                               </p>
                             </div>
                             <label className="secondary-btn" style={{ padding: "6px 12px", fontSize: 12, cursor: "pointer" }}>
@@ -4424,6 +5074,40 @@ export default function App() {
                               </button>
                             )}
                           </div>
+
+                          {localTracks.length > 0 && (
+                            <div className="local-toolbar-row">
+                              <div className="chip-row">
+                                {(
+                                  [
+                                    ["albums", `專輯牆 (${localAlbums.length})`],
+                                    ["tracks", `全部曲目 (${localFilteredTracks.length})`],
+                                    ["artists", `藝人 (${localArtists.length})`],
+                                  ] as const
+                                ).map(([mode, label]) => (
+                                  <button
+                                    key={mode}
+                                    type="button"
+                                    className={`chip-btn ${localViewMode === mode ? "active" : ""}`}
+                                    onClick={() => {
+                                      setLocalViewMode(mode);
+                                      setSelectedLocalAlbum(null);
+                                    }}
+                                  >
+                                    {label}
+                                  </button>
+                                ))}
+                              </div>
+                              <input
+                                type="text"
+                                className="text-field"
+                                style={{ minWidth: 200, maxWidth: 280 }}
+                                placeholder="篩選歌名、藝人或專輯..."
+                                value={localSearchQuery}
+                                onChange={(e) => setLocalSearchQuery(e.target.value)}
+                              />
+                            </div>
+                          )}
                         </section>
 
                         {localTracks.length === 0 ? (
@@ -4431,13 +5115,126 @@ export default function App() {
                             <FileMusic size={32} />
                             <div>尚未掃描到本機音檔，請輸入路徑並點擊「掃描本機音樂資料夾」。</div>
                           </div>
+                        ) : localViewMode === "albums" ? (
+                          selectedLocalAlbum ? (
+                            (() => {
+                              const albumObj = localAlbums.find((a) => a.name === selectedLocalAlbum);
+                              if (!albumObj) return null;
+                              return (
+                                <div className="panel-card" style={{ gap: 14 }}>
+                                  <div className="section-header" style={{ marginBottom: 4 }}>
+                                    <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
+                                      <button
+                                        type="button"
+                                        className="secondary-btn"
+                                        style={{ padding: "6px 10px", fontSize: 12 }}
+                                        onClick={() => setSelectedLocalAlbum(null)}
+                                      >
+                                        <ArrowLeft size={14} /> 返回專輯牆
+                                      </button>
+                                      {albumObj.cover ? (
+                                        <img src={albumObj.cover} alt={albumObj.name} className="album-detail-thumb" />
+                                      ) : (
+                                        <div className="album-detail-thumb album-thumb-fallback">
+                                          <Disc3 size={28} />
+                                        </div>
+                                      )}
+                                      <div style={{ minWidth: 0 }}>
+                                        <h3 className="section-title truncate">{albumObj.name}</h3>
+                                        <p className="section-sub truncate">
+                                          {albumObj.artist}
+                                          {albumObj.year ? ` · ${albumObj.year}` : ""} · 共 {albumObj.tracks.length} 首
+                                        </p>
+                                      </div>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="primary-btn"
+                                      onClick={() => playTrackFromList(albumObj.tracks[0], albumObj.tracks)}
+                                    >
+                                      <Play size={14} fill="currentColor" /> 播放專輯
+                                    </button>
+                                  </div>
+                                  <TrackTable
+                                    tracks={albumObj.tracks}
+                                    currentVideoId={currentTrack?.videoId}
+                                    favoriteIds={favoriteIds}
+                                    playlists={playlists}
+                                    onPlayTrack={(t) => playTrackFromList(t, albumObj.tracks)}
+                                    onPlayNext={addTrackNext}
+                                    onAddToQueue={addTrackToQueue}
+                                    onToggleFavorite={toggleFavorite}
+                                    onAddToPlaylist={handleAddTrackToPlaylist}
+                                  />
+                                </div>
+                              );
+                            })()
+                          ) : (
+                            <div className="album-wall-grid">
+                              {localAlbums.map((alb) => (
+                                <button
+                                  key={alb.name}
+                                  type="button"
+                                  className="album-wall-card"
+                                  onClick={() => setSelectedLocalAlbum(alb.name)}
+                                >
+                                  <div className="album-wall-cover-wrap">
+                                    {alb.cover ? (
+                                      <img src={alb.cover} alt={alb.name} className="album-wall-cover" />
+                                    ) : (
+                                      <div className="album-wall-cover album-thumb-fallback">
+                                        <Disc3 size={36} />
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div className="album-wall-title truncate">{alb.name}</div>
+                                  <div className="album-wall-sub truncate">
+                                    {alb.artist}
+                                    {alb.year ? ` · ${alb.year}` : ""} · {alb.tracks.length} 首
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
+                          )
+                        ) : localViewMode === "artists" ? (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                            {localArtists.map((art) => (
+                              <div key={art.name} className="panel-card" style={{ gap: 10 }}>
+                                <div className="section-header" style={{ marginBottom: 0 }}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <h3 className="section-title truncate">{art.name}</h3>
+                                    <p className="section-sub">{art.tracks.length} 首本機曲目</p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="secondary-btn"
+                                    style={{ padding: "6px 12px", fontSize: 12 }}
+                                    onClick={() => playTrackFromList(art.tracks[0], art.tracks)}
+                                  >
+                                    <Play size={13} fill="currentColor" /> 播放全部
+                                  </button>
+                                </div>
+                                <TrackTable
+                                  tracks={art.tracks}
+                                  currentVideoId={currentTrack?.videoId}
+                                  favoriteIds={favoriteIds}
+                                  playlists={playlists}
+                                  onPlayTrack={(t) => playTrackFromList(t, art.tracks)}
+                                  onPlayNext={addTrackNext}
+                                  onAddToQueue={addTrackToQueue}
+                                  onToggleFavorite={toggleFavorite}
+                                  onAddToPlaylist={handleAddTrackToPlaylist}
+                                />
+                              </div>
+                            ))}
+                          </div>
                         ) : (
                           <TrackTable
-                            tracks={localTracks}
+                            tracks={localFilteredTracks}
                             currentVideoId={currentTrack?.videoId}
                             favoriteIds={favoriteIds}
                             playlists={playlists}
-                            onPlayTrack={(t) => playTrackFromList(t, localTracks)}
+                            onPlayTrack={(t) => playTrackFromList(t, localFilteredTracks)}
                             onPlayNext={addTrackNext}
                             onAddToQueue={addTrackToQueue}
                             onToggleFavorite={toggleFavorite}
@@ -4540,338 +5337,626 @@ export default function App() {
                   </div>
                 )}
 
-                {/* SETTINGS, AUDIO QUALITY, AUTO-UPDATER & CROSS-PLATFORM VIEW */}
+                {/* SETTINGS, AUDIO QUALITY, INTEGRATIONS, AUTO-UPDATER & PLATFORM HONESTY */}
                 {navTab === "settings" && (
-                  <div className="settings-grid">
-                    <div className="panel-card">
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                        <h3 style={{ margin: 0, fontSize: 16 }}>音質引擎與介面外觀設定</h3>
-                        <span className="quality-badge">
-                          {engineStatus ? `${engineStatus.platform} / ${engineStatus.arch}` : "Cross-Platform"}
+                  <div className="settings-accordion-list">
+                    {/* Group 1: Audio & Playback (Expanded by default) */}
+                    <section className="settings-accordion">
+                      <button
+                        type="button"
+                        className="settings-accordion-head"
+                        onClick={() =>
+                          setSettingsOpenGroups((prev) => ({ ...prev, audio: !prev.audio }))
+                        }
+                      >
+                        <div className="settings-accordion-title">
+                          <Sliders size={17} style={{ color: "var(--accent-secondary)" }} />
+                          <span>音訊引擎、外觀與播放設定</span>
+                        </div>
+                        <span className="settings-accordion-chevron">
+                          {settingsOpenGroups.audio ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
                         </span>
-                      </div>
+                      </button>
 
-                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                        串流音質來源優先順序：
-                      </div>
-                      <div className="chip-row">
-                        {(
-                          [
-                            ["lossless", "最高音質 (48kHz Opus / 最高位元率)"],
-                            ["high", "高音質 (AAC/M4A)"],
-                            ["standard", "標準省流"],
-                          ] as const
-                        ).map(([q, lbl]) => (
-                          <button
-                            key={q}
-                            type="button"
-                            className={`chip-btn ${audioQuality === q ? "active" : ""}`}
-                            onClick={() => setAudioQuality(q)}
-                          >
-                            {lbl}
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="auto-radio-card" style={{ marginTop: 2 }}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            Pure Direct 無壓縮原音直通
+                      {settingsOpenGroups.audio && (
+                        <div className="settings-accordion-body">
+                          <div className="settings-block">
+                            <div className="settings-label">串流音質來源優先順序</div>
+                            <p className="settings-help">
+                              雲端串流來自 YouTube / YouTube Music（Opus / AAC 有損編碼）；如需真無損音質，請於「媒體庫 → 本機音樂庫」播放本機 FLAC / WAV / ALAC 音檔。
+                            </p>
+                            <div className="chip-row">
+                              {(
+                                [
+                                  ["lossless", "最高位元率（Opus 48kHz 優先）"],
+                                  ["high", "高音質（AAC / M4A）"],
+                                  ["standard", "標準省流"],
+                                ] as const
+                              ).map(([q, lbl]) => (
+                                <button
+                                  key={q}
+                                  type="button"
+                                  className={`chip-btn ${audioQuality === q ? "active" : ""}`}
+                                  onClick={() => setAudioQuality(q)}
+                                >
+                                  {lbl}
+                                </button>
+                              ))}
+                            </div>
                           </div>
-                          <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
-                            繞過動態壓縮限幅器，保留完整瞬態動態與音場細節（建議開啟）
+
+                          <div className="auto-radio-card">
+                            <div style={{ minWidth: 0 }}>
+                              <div className="settings-toggle-title">
+                                DSP 直通（繞過動態壓縮／限幅器）
+                              </div>
+                              <div className="settings-help" style={{ marginTop: 4 }}>
+                                跳過 Web Audio 輸出端限幅器與動態壓縮，保留完整瞬態動態。注意：此開關不改變雲端串流原本的有損編碼格式。
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className={`toggle-switch ${pureDirect ? "on" : ""}`}
+                              onClick={() => {
+                                const next = !pureDirect;
+                                setPureDirect(next);
+                                showToast(
+                                  next
+                                    ? "已啟用 DSP 直通（繞過動態壓縮／限幅器）"
+                                    : "已啟用防破音安全限幅器 (Limiter)"
+                                );
+                              }}
+                              aria-label="切換 DSP 直通（繞過動態壓縮限幅器）"
+                            >
+                              <span className="toggle-knob" />
+                            </button>
+                          </div>
+
+                          <div className="auto-radio-card">
+                            <div style={{ minWidth: 0 }}>
+                              <div className="settings-toggle-title">
+                                動態響度壓縮 (Dynamic Loudness Compressor)
+                              </div>
+                              <div className="settings-help" style={{ marginTop: 4 }}>
+                                適合夜間或背景聆聽；若希望依曲目標籤準確平衡音量，建議前往「音效控制」啟用 ReplayGain。
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className={`toggle-switch ${loudnessNorm ? "on" : ""}`}
+                              onClick={() => setLoudnessNorm((v) => !v)}
+                              aria-label="切換動態響度壓縮"
+                            >
+                              <span className="toggle-knob" />
+                            </button>
+                          </div>
+
+                          <div className="settings-block">
+                            <div className="settings-label">底部播放列資訊顯示</div>
+                            <div className="chip-row">
+                              {(
+                                [
+                                  ["lyrics", "即時單句同步歌詞"],
+                                  ["spectrum", "迷你即時 FFT 頻譜"],
+                                  ["off", "精簡隱藏"],
+                                ] as const
+                              ).map(([mode, lbl]) => (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  className={`chip-btn ${playerBarMode === mode ? "active" : ""}`}
+                                  onClick={() => setPlayerBarMode(mode)}
+                                >
+                                  {lbl}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="settings-block">
+                            <div className="settings-label">介面外觀風格</div>
+                            <div className="chip-row">
+                              <button
+                                type="button"
+                                className={`chip-btn ${glassMode === "acrylic" ? "active" : ""}`}
+                                onClick={() => setGlassMode("acrylic")}
+                              >
+                                質感深色霧面 (Acrylic / Mica)
+                              </button>
+                              <button
+                                type="button"
+                                className={`chip-btn ${glassMode === "lite" ? "active" : ""}`}
+                                onClick={() => setGlassMode("lite")}
+                              >
+                                純淨極簡深黑 (Solid)
+                              </button>
+                            </div>
+                          </div>
+
+                          {streamInfo && (
+                            <div className="settings-readout-box">
+                              <div className="info-kv">
+                                <span className="info-k">目前實際格式與位元率</span>
+                                <span className="info-v">
+                                  {streamInfo.acodec.toUpperCase()} · {streamInfo.abr} · {streamInfo.sampleRate}
+                                </span>
+                              </div>
+                              <div className="info-kv">
+                                <span className="info-k">DSP 輸出路徑 / 來源引擎</span>
+                                <span className="info-v">
+                                  {loudnessNorm
+                                    ? "動態響度壓縮"
+                                    : pureDirect
+                                      ? "DSP 直通（繞過限幅器）"
+                                      : "防破音限幅器"}{" "}
+                                  · {streamInfo.engineUsed}
+                                </span>
+                              </div>
+                              <div className="info-kv">
+                                <span className="info-k">ReplayGain 增益</span>
+                                <span className="info-v tabular-nums">
+                                  {replayGainMode === "off"
+                                    ? "已關閉"
+                                    : `${replayGainResult.appliedDb > 0 ? "+" : ""}${replayGainResult.appliedDb.toFixed(2)} dB`}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="auto-radio-card">
+                            <div style={{ minWidth: 0 }}>
+                              <div className="settings-toggle-title">
+                                關閉視窗時縮小至系統匣 (背景播放)
+                              </div>
+                              <div className="settings-help" style={{ marginTop: 4 }}>
+                                桌面版點擊右上角關閉時保留常駐列與系統媒體控制。
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className={`toggle-switch ${closeToTray ? "on" : ""}`}
+                              onClick={() => {
+                                const next = !closeToTray;
+                                setCloseToTray(next);
+                                void setCloseToTrayCmd(next).catch(() => {});
+                                showToast(next ? "已啟用縮小至系統匣背景播放" : "關閉視窗時將直接退出程式");
+                              }}
+                              aria-label="切換關閉時最小化至系統匣"
+                            >
+                              <span className="toggle-knob" />
+                            </button>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          className={`toggle-switch ${pureDirect ? "on" : ""}`}
-                          onClick={() => {
-                            const next = !pureDirect;
-                            setPureDirect(next);
-                            showToast(
-                              next
-                                ? "已啟用 Pure Direct 無壓縮原音直通"
-                                : "已啟用防破音安全限幅器 (Limiter)"
-                            );
-                          }}
-                          aria-label="切換 Pure Direct 無壓縮原音直通"
-                        >
-                          <span className="toggle-knob" />
-                        </button>
-                      </div>
+                      )}
+                    </section>
 
-                      <div className="auto-radio-card" style={{ marginTop: 2 }}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            音量標準化 (Loudness Normalization)
+                    {/* Group 2: Desktop Lyrics, Discord RPC & Last.fm */}
+                    <section className="settings-accordion">
+                      <button
+                        type="button"
+                        className="settings-accordion-head"
+                        onClick={() =>
+                          setSettingsOpenGroups((prev) => ({
+                            ...prev,
+                            integrations: !prev.integrations,
+                          }))
+                        }
+                      >
+                        <div className="settings-accordion-title">
+                          <PictureInPicture2 size={17} style={{ color: "var(--accent-secondary)" }} />
+                          <span>桌面歌詞、Discord Rich Presence 與 Last.fm</span>
+                        </div>
+                        <span className="settings-accordion-chevron">
+                          {settingsOpenGroups.integrations ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
+                        </span>
+                      </button>
+
+                      {settingsOpenGroups.integrations && (
+                        <div className="settings-accordion-body">
+                          <div className="auto-radio-card">
+                            <div style={{ minWidth: 0 }}>
+                              <div className="settings-toggle-title">桌面懸浮歌詞視窗（桌面版）</div>
+                              <div className="settings-help" style={{ marginTop: 4 }}>
+                                開啟可自由拖曳、調整字體大小與置頂鎖定的獨立無邊框歌詞條。
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="secondary-btn"
+                              style={{ padding: "7px 12px", fontSize: 12.5, flexShrink: 0 }}
+                              onClick={() => void handleToggleDesktopLyrics()}
+                            >
+                              {desktopLyricsOpen ? "關閉桌面歌詞" : "開啟桌面歌詞"}
+                            </button>
                           </div>
-                          <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
-                            自動平衡不同曲目間的響度落差，夜間或混排播放更舒適
+
+                          <div className="settings-subcard">
+                            <div className="auto-radio-card" style={{ padding: 0, background: "transparent", border: "none" }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div className="settings-toggle-title">Discord Rich Presence（桌面版 IPC）</div>
+                                <div className="settings-help" style={{ marginTop: 4 }}>
+                                  透過本機 Discord IPC 顯示「正在聆聽」曲目與進度；請填入您的 Discord Application Client ID。
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className={`toggle-switch ${discordRpcEnabled ? "on" : ""}`}
+                                onClick={() => {
+                                  const next = !discordRpcEnabled;
+                                  setDiscordRpcEnabled(next);
+                                  if (!next && discordClientId.trim()) {
+                                    discordClearPresence(discordClientId).catch(() => {});
+                                  }
+                                }}
+                                aria-label="切換 Discord Rich Presence"
+                              >
+                                <span className="toggle-knob" />
+                              </button>
+                            </div>
+                            <input
+                              type="text"
+                              className="text-field"
+                              placeholder="Discord Application Client ID（例如 123456789012345678）"
+                              value={discordClientId}
+                              onChange={(e) => setDiscordClientId(e.target.value)}
+                            />
+                          </div>
+
+                          <div className="settings-subcard">
+                            <div className="auto-radio-card" style={{ padding: 0, background: "transparent", border: "none" }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div className="settings-toggle-title">
+                                  Last.fm Scrobble
+                                  {lastfmSessionKey && lastfmUsername ? ` · 已連線 (${lastfmUsername})` : ""}
+                                </div>
+                                <div className="settings-help" style={{ marginTop: 4 }}>
+                                  曲目播放達 50% 或 4 分鐘自動記錄至 Last.fm；密碼僅用於單次換取 Session Key，絕不寫入本機設定檔。
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className={`toggle-switch ${lastfmEnabled ? "on" : ""}`}
+                                onClick={() => setLastfmEnabled((v) => !v)}
+                                aria-label="切換 Last.fm Scrobble"
+                              >
+                                <span className="toggle-knob" />
+                              </button>
+                            </div>
+
+                            <div className="settings-form-grid">
+                              <input
+                                type="text"
+                                className="text-field"
+                                placeholder="Last.fm API Key"
+                                value={lastfmApiKey}
+                                onChange={(e) => setLastfmApiKey(e.target.value)}
+                              />
+                              <input
+                                type="password"
+                                className="text-field"
+                                placeholder="Last.fm API Secret"
+                                value={lastfmApiSecret}
+                                onChange={(e) => setLastfmApiSecret(e.target.value)}
+                              />
+                              <input
+                                type="text"
+                                className="text-field"
+                                placeholder="Last.fm 使用者名稱"
+                                value={lastfmUsername}
+                                onChange={(e) => setLastfmUsername(e.target.value)}
+                              />
+                              <input
+                                type="password"
+                                className="text-field"
+                                placeholder="密碼（僅單次登入換取 Token，不儲存）"
+                                value={lastfmPasswordInput}
+                                onChange={(e) => setLastfmPasswordInput(e.target.value)}
+                              />
+                            </div>
+                            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                              <button
+                                type="button"
+                                className="primary-btn"
+                                style={{ padding: "7px 14px", fontSize: 12.5 }}
+                                disabled={lastfmAuthLoading}
+                                onClick={() => void handleLastfmLogin()}
+                              >
+                                {lastfmAuthLoading ? <Loader2 size={14} className="spin" /> : null}
+                                {lastfmSessionKey ? "重新登入 Last.fm" : "登入取得 Session Key"}
+                              </button>
+                              {lastfmSessionKey && (
+                                <button
+                                  type="button"
+                                  className="secondary-btn"
+                                  style={{ padding: "7px 12px", fontSize: 12.5 }}
+                                  onClick={() => {
+                                    setLastfmSessionKey("");
+                                    setLastfmEnabled(false);
+                                    showToast("已登出 Last.fm");
+                                  }}
+                                >
+                                  清除連線
+                                </button>
+                              )}
+                            </div>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          className={`toggle-switch ${loudnessNorm ? "on" : ""}`}
-                          onClick={() => setLoudnessNorm((v) => !v)}
-                          aria-label="切換音量標準化"
-                        >
-                          <span className="toggle-knob" />
-                        </button>
-                      </div>
+                      )}
+                    </section>
 
-                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
-                        介面外觀風格：
-                      </div>
-                      <div className="chip-row">
-                        <button
-                          type="button"
-                          className={`chip-btn ${glassMode === "acrylic" ? "active" : ""}`}
-                          onClick={() => setGlassMode("acrylic")}
-                        >
-                          質感深色霧面 (Acrylic / Mica)
-                        </button>
-                        <button
-                          type="button"
-                          className={`chip-btn ${glassMode === "lite" ? "active" : ""}`}
-                          onClick={() => setGlassMode("lite")}
-                        >
-                          純淨極簡深黑 (Solid)
-                        </button>
-                      </div>
+                    {/* Group 3: Audio Cache & Offline Space */}
+                    <section className="settings-accordion">
+                      <button
+                        type="button"
+                        className="settings-accordion-head"
+                        onClick={() =>
+                          setSettingsOpenGroups((prev) => ({ ...prev, cache: !prev.cache }))
+                        }
+                      >
+                        <div className="settings-accordion-title">
+                          <HardDrive size={17} style={{ color: "var(--accent-secondary)" }} />
+                          <span>音訊智慧快取與離線空間</span>
+                        </div>
+                        <span className="settings-accordion-chevron">
+                          {settingsOpenGroups.cache ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
+                        </span>
+                      </button>
 
-                      {streamInfo && (
-                        <>
+                      {settingsOpenGroups.cache && (
+                        <div className="settings-accordion-body">
                           <div className="info-kv">
-                            <span className="info-k">目前音訊規格</span>
-                            <span className="info-v">
-                              {streamInfo.qualityLabel} ({streamInfo.acodec} · {streamInfo.abr})
+                            <span className="info-k">已快取曲目數</span>
+                            <span className="info-v tabular-nums">
+                              {cacheStats ? `${cacheStats.entryCount} 首` : "統計中..."}
                             </span>
                           </div>
                           <div className="info-kv">
-                            <span className="info-k">處理路徑 / 引擎</span>
-                            <span className="info-v">
-                              {loudnessNorm
-                                ? "Loudness Norm"
-                                : pureDirect
-                                  ? "Pure Direct 直通"
-                                  : "EQ Limiter"}{" "}
-                              · {streamInfo.engineUsed}
+                            <span className="info-k">快取佔用空間 / LRU 上限</span>
+                            <span className="info-v tabular-nums">
+                              {cacheStats
+                                ? `${formatBytes(cacheStats.totalBytes)} / ${formatBytes(cacheStats.maxBytes)}`
+                                : "0 B / 2.00 GB"}
                             </span>
                           </div>
-                        </>
-                      )}
-
-                      <div className="auto-radio-card" style={{ marginTop: 4 }}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            關閉視窗時縮小至系統匣 (背景播放)
+                          {cacheStats?.cacheDir && (
+                            <div className="settings-block">
+                              <div className="settings-label">快取資料夾完整路徑</div>
+                              <div className="path-copy-box">
+                                <code>{cacheStats.cacheDir}</code>
+                                <button
+                                  type="button"
+                                  className="secondary-btn"
+                                  style={{ padding: "5px 10px", fontSize: 12, flexShrink: 0 }}
+                                  onClick={() => {
+                                    void navigator.clipboard
+                                      ?.writeText(cacheStats.cacheDir)
+                                      .then(() => showToast("已複製快取資料夾路徑"))
+                                      .catch(() => showToast("複製路徑失敗", true));
+                                  }}
+                                >
+                                  <Copy size={13} /> 複製
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                          <p className="settings-help">
+                            曲目播放或緩衝達 80% 後自動寫入本機快取，重播即時開啟不重抓網路；超出 2 GB 上限時依 LRU 機制清除最久未播音檔。
+                          </p>
+                          <div>
+                            <button
+                              type="button"
+                              className="secondary-btn"
+                              style={{ padding: "7px 12px", fontSize: 12.5 }}
+                              onClick={() => {
+                                void clearAudioCache()
+                                  .then(() => {
+                                    showToast("已清空本機串流音訊快取");
+                                    void refreshEngineStatus();
+                                  })
+                                  .catch((err) => showToast(`清理快取失敗: ${String(err)}`, true));
+                              }}
+                            >
+                              <Trash2 size={13} />
+                              清理音訊快取
+                            </button>
                           </div>
-                          <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
-                            點擊右上角關閉時保留常駐列與系統媒體控制
+                        </div>
+                      )}
+                    </section>
+
+                    {/* Group 4: App & Core Updates */}
+                    <section className="settings-accordion">
+                      <button
+                        type="button"
+                        className="settings-accordion-head"
+                        onClick={() =>
+                          setSettingsOpenGroups((prev) => ({ ...prev, updates: !prev.updates }))
+                        }
+                      >
+                        <div className="settings-accordion-title">
+                          <ArrowUpCircle size={17} style={{ color: "var(--accent-secondary)" }} />
+                          <span>版本檢查與串流核心更新</span>
+                          {(updateStatus?.appUpdateAvailable || updateStatus?.ytdlpUpdateAvailable) && (
+                            <span className="nav-badge dj" style={{ marginLeft: 4 }}>NEW</span>
+                          )}
+                        </div>
+                        <span className="settings-accordion-chevron">
+                          {settingsOpenGroups.updates ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
+                        </span>
+                      </button>
+
+                      {settingsOpenGroups.updates && (
+                        <div className="settings-accordion-body">
+                          <div className="info-kv">
+                            <span className="info-k">AetherMusic 目前版本</span>
+                            <span className="info-v tabular-nums">
+                              v{updateStatus?.currentAppVersion || appVersion}
+                              {updateStatus?.latestAppVersion && updateStatus.appUpdateAvailable
+                                ? ` → 最新 v${updateStatus.latestAppVersion}`
+                                : updateStatus?.latestAppVersion
+                                  ? "（已是最新）"
+                                  : ""}
+                            </span>
+                          </div>
+                          <div className="info-kv">
+                            <span className="info-k">串流核心 (yt-dlp / InnerTube)</span>
+                            <span className="info-v tabular-nums">
+                              {updateStatus?.ytdlpCurrentVersion || engineStatus?.ytdlpVersion || "Rust InnerTube"}
+                              {updateStatus?.ytdlpLatestVersion && updateStatus.ytdlpUpdateAvailable
+                                ? ` → 最新 ${updateStatus.ytdlpLatestVersion}`
+                                : ""}
+                            </span>
+                          </div>
+                          {updateStatus?.releaseNotes && (
+                            <div className="path-copy-box">
+                              <code>{updateStatus.releaseNotes}</code>
+                            </div>
+                          )}
+
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                            <button
+                              type="button"
+                              className="secondary-btn"
+                              style={{ padding: "8px 14px", fontSize: 12.5 }}
+                              onClick={() => void handleCheckUpdates(false)}
+                              disabled={checkingUpdate}
+                            >
+                              <RefreshCw size={13} className={checkingUpdate ? "spin" : ""} />
+                              檢查更新
+                            </button>
+                            {updateStatus?.appUpdateAvailable && (
+                              <button
+                                type="button"
+                                className="primary-btn"
+                                style={{ padding: "8px 14px", fontSize: 12.5 }}
+                                onClick={() => void handleRunAppUpdate()}
+                                disabled={updatingApp || updatingCore}
+                              >
+                                {updatingApp ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
+                                {updatingApp
+                                  ? "下載並安裝更新中..."
+                                  : `一鍵更新 AetherMusic v${updateStatus.latestAppVersion}`}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className={updateStatus?.appUpdateAvailable ? "secondary-btn" : "primary-btn"}
+                              style={{ padding: "8px 14px", fontSize: 12.5 }}
+                              onClick={() => void handleRunCoreUpdate()}
+                              disabled={updatingCore || updatingApp}
+                            >
+                              {updatingCore ? <Loader2 size={14} className="spin" /> : <ArrowUpCircle size={14} />}
+                              {updatingCore ? "更新串流核心中..." : "一鍵更新串流核心"}
+                            </button>
+                            {updateStatus?.releaseUrl && (
+                              <button
+                                type="button"
+                                className="secondary-btn"
+                                style={{ padding: "8px 14px", fontSize: 12.5 }}
+                                onClick={() => void handleOpenExternalUrl(updateStatus.releaseUrl)}
+                              >
+                                前往 GitHub Releases
+                              </button>
+                            )}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          className={`toggle-switch ${closeToTray ? "on" : ""}`}
-                          onClick={() => {
-                            const next = !closeToTray;
-                            setCloseToTray(next);
-                            void setCloseToTrayCmd(next).catch(() => {});
-                            showToast(next ? "已啟用縮小至系統匣背景播放" : "關閉視窗時將直接退出程式");
-                          }}
-                          aria-label="切換關閉時最小化至系統匣"
-                        >
-                          <span className="toggle-knob" />
-                        </button>
-                      </div>
-                    </div>
+                      )}
+                    </section>
 
-                    {/* Audio Cache Stats Panel */}
-                    <div className="panel-card">
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <HardDrive size={18} style={{ color: "var(--accent-secondary)" }} />
-                          <h3 style={{ margin: 0, fontSize: 16 }}>音訊智慧快取與離線空間</h3>
+                    {/* Group 5: Platform Honesty, Engine Diagnostics & GPL-3.0 */}
+                    <section className="settings-accordion">
+                      <button
+                        type="button"
+                        className="settings-accordion-head"
+                        onClick={() =>
+                          setSettingsOpenGroups((prev) => ({ ...prev, system: !prev.system }))
+                        }
+                      >
+                        <div className="settings-accordion-title">
+                          <ShieldCheck size={17} style={{ color: "var(--accent-secondary)" }} />
+                          <span>系統診斷、平台支援說明與 GPL-3.0 授權</span>
                         </div>
-                        <button
-                          type="button"
-                          className="secondary-btn"
-                          style={{ padding: "6px 11px", fontSize: 12 }}
-                          onClick={() => {
-                            void clearAudioCache()
-                              .then(() => {
-                                showToast("已清空本機串流音訊快取");
-                                void refreshEngineStatus();
-                              })
-                              .catch((err) => showToast(`清理快取失敗: ${String(err)}`, true));
-                          }}
-                        >
-                          <Trash2 size={13} />
-                          清理音訊快取
-                        </button>
-                      </div>
+                        <span className="settings-accordion-chevron">
+                          {settingsOpenGroups.system ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
+                        </span>
+                      </button>
 
-                      <div className="info-kv">
-                        <span className="info-k">已快取曲目數</span>
-                        <span className="info-v tabular-nums">
-                          {cacheStats ? `${cacheStats.entryCount} 首` : "統計中..."}
-                        </span>
-                      </div>
-                      <div className="info-kv">
-                        <span className="info-k">快取佔用空間 / LRU 上限</span>
-                        <span className="info-v tabular-nums">
-                          {cacheStats
-                            ? `${formatBytes(cacheStats.totalBytes)} / ${formatBytes(cacheStats.maxBytes)}`
-                            : "0 B / 2.00 GB"}
-                        </span>
-                      </div>
-                      {cacheStats?.cacheDir && (
-                        <div className="code-pill" title={cacheStats.cacheDir}>
-                          {cacheStats.cacheDir}
+                      {settingsOpenGroups.system && (
+                        <div className="settings-accordion-body">
+                          <div className="info-kv">
+                            <span className="info-k">目前執行環境</span>
+                            <span className="info-v">
+                              {engineStatus ? `${engineStatus.platform} / ${engineStatus.arch}` : "偵測中"}
+                            </span>
+                          </div>
+                          <div className="info-kv">
+                            <span className="info-k">主力支援平台</span>
+                            <span className="info-v">Windows / Linux / Android</span>
+                          </div>
+                          <div className="info-kv">
+                            <span className="info-k">macOS / iOS 狀態</span>
+                            <span className="info-v">macOS 社群實驗版（無實機測試）· iOS 不支援</span>
+                          </div>
+                          <div className="info-kv">
+                            <span className="info-k">全域快捷鍵</span>
+                            <span className="info-v">Ctrl/Cmd+Alt+Space (播放) · M (迷你視窗)</span>
+                          </div>
+                          <div className="info-kv">
+                            <span className="info-k">本地 Range 代理伺服器</span>
+                            <span className="info-v tabular-nums">
+                              {engineStatus?.proxyPort
+                                ? `http://127.0.0.1:${engineStatus.proxyPort}`
+                                : "未啟動"}
+                            </span>
+                          </div>
+
+                          {engineStatus?.ytdlpPath && (
+                            <div className="settings-block">
+                              <div className="settings-label">yt-dlp 執行檔完整路徑</div>
+                              <div className="path-copy-box">
+                                <code>{engineStatus.ytdlpPath}</code>
+                                <button
+                                  type="button"
+                                  className="secondary-btn"
+                                  style={{ padding: "5px 10px", fontSize: 12, flexShrink: 0 }}
+                                  onClick={() => {
+                                    void navigator.clipboard
+                                      ?.writeText(engineStatus.ytdlpPath)
+                                      .then(() => showToast("已複製 yt-dlp 路徑"))
+                                      .catch(() => showToast("複製路徑失敗", true));
+                                  }}
+                                >
+                                  <Copy size={13} /> 複製
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          <p className="settings-help">
+                            採用 <strong>GNU General Public License v3.0 (GPL-3.0)</strong> 開源授權發佈。若需協助回報 Android 播放除錯紀錄，可連接 USB 後執行 <code>adb logcat -s AetherMusic</code>。
+                          </p>
+                          <div className="path-copy-box">
+                            <code>https://github.com/hankyleisplay/AetherMusic</code>
+                            <button
+                              type="button"
+                              className="secondary-btn"
+                              style={{ padding: "5px 10px", fontSize: 12, flexShrink: 0 }}
+                              onClick={() => void refreshEngineStatus(true, true)}
+                              disabled={detectingEngine}
+                            >
+                              <RefreshCw size={13} className={detectingEngine ? "spin" : ""} />
+                              {detectingEngine ? "偵測中..." : "重新偵測引擎"}
+                            </button>
+                          </div>
                         </div>
                       )}
-                      <p style={{ margin: 0, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-                        播放達 80% 或完整緩衝後自動寫入本機快取，重播秒開零等待；超出上限時自動依 LRU 機制清除最久未播音檔。
-                      </p>
-                    </div>
-
-                    {/* Auto-Updater Panel */}
-                    <div className="panel-card">
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <ArrowUpCircle size={18} style={{ color: "var(--accent-secondary)" }} />
-                          <h3 style={{ margin: 0, fontSize: 16 }}>自動檢查與核心更新</h3>
-                        </div>
-                        <button
-                          type="button"
-                          className="secondary-btn"
-                          style={{ padding: "6px 11px", fontSize: 12 }}
-                          onClick={() => void handleCheckUpdates(false)}
-                          disabled={checkingUpdate}
-                        >
-                          <RefreshCw size={13} className={checkingUpdate ? "spin" : ""} />
-                          檢查更新
-                        </button>
-                      </div>
-
-                      <div className="info-kv">
-                        <span className="info-k">AetherMusic 目前版本</span>
-                        <span className="info-v tabular-nums">
-                          v{updateStatus?.currentAppVersion || appVersion}
-                          {updateStatus?.latestAppVersion && updateStatus.appUpdateAvailable
-                            ? ` → 最新 v${updateStatus.latestAppVersion}`
-                            : updateStatus?.latestAppVersion
-                              ? " (已是最新)"
-                              : ""}
-                        </span>
-                      </div>
-                      <div className="info-kv">
-                        <span className="info-k">串流核心 (yt-dlp / InnerTube)</span>
-                        <span className="info-v tabular-nums">
-                          {updateStatus?.ytdlpCurrentVersion || engineStatus?.ytdlpVersion || "Rust InnerTube"}
-                          {updateStatus?.ytdlpLatestVersion && updateStatus.ytdlpUpdateAvailable
-                            ? ` → 最新 ${updateStatus.ytdlpLatestVersion}`
-                            : ""}
-                        </span>
-                      </div>
-                      {updateStatus?.releaseNotes && (
-                        <div className="code-pill" title={updateStatus.releaseNotes}>
-                          {updateStatus.releaseNotes}
-                        </div>
-                      )}
-
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                        {updateStatus?.appUpdateAvailable && (
-                          <button
-                            type="button"
-                            className="primary-btn"
-                            style={{ padding: "8px 14px", fontSize: 12.5 }}
-                            onClick={() => void handleRunAppUpdate()}
-                            disabled={updatingApp || updatingCore}
-                          >
-                            {updatingApp ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
-                            {updatingApp
-                              ? "下載並安裝更新中..."
-                              : `一鍵更新 AetherMusic v${updateStatus.latestAppVersion}`}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className={updateStatus?.appUpdateAvailable ? "secondary-btn" : "primary-btn"}
-                          style={{ padding: "8px 14px", fontSize: 12.5 }}
-                          onClick={() => void handleRunCoreUpdate()}
-                          disabled={updatingCore || updatingApp}
-                        >
-                          {updatingCore ? <Loader2 size={14} className="spin" /> : <ArrowUpCircle size={14} />}
-                          {updatingCore ? "更新串流核心中..." : "一鍵更新串流核心"}
-                        </button>
-                        {updateStatus?.releaseUrl && (
-                          <button
-                            type="button"
-                            className="secondary-btn"
-                            style={{ padding: "8px 14px", fontSize: 12.5 }}
-                            onClick={() => void handleOpenExternalUrl(updateStatus.releaseUrl)}
-                          >
-                            前往 GitHub Releases
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Engine Status & GPL-3.0 */}
-                    <div className="panel-card">
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <ShieldCheck size={18} style={{ color: "var(--accent-secondary)" }} />
-                          <h3 style={{ margin: 0, fontSize: 16 }}>跨平臺引擎與 GPL-3.0 授權</h3>
-                        </div>
-                        <button
-                          type="button"
-                          className="secondary-btn"
-                          style={{ padding: "6px 11px", fontSize: 12, flexShrink: 0 }}
-                          onClick={() => void refreshEngineStatus(true, true)}
-                          disabled={detectingEngine}
-                        >
-                          <RefreshCw size={13} className={detectingEngine ? "spin" : ""} />
-                          {detectingEngine ? "偵測中..." : "重新偵測"}
-                        </button>
-                      </div>
-                      <div className="info-kv">
-                        <span className="info-k">跨平臺架構</span>
-                        <span className="info-v">Windows / macOS / Linux / Android (Tauri v2)</span>
-                      </div>
-                      <div className="info-kv">
-                        <span className="info-k">全域快捷鍵</span>
-                        <span className="info-v" style={{ fontSize: 11.5 }}>
-                          Ctrl/Cmd+Alt+Space (播放) · M (迷你視窗)
-                        </span>
-                      </div>
-                      <div className="info-kv">
-                        <span className="info-k">本地 Range 代理伺服器</span>
-                        <span className="info-v tabular-nums">
-                          {engineStatus?.proxyPort
-                            ? `http://127.0.0.1:${engineStatus.proxyPort}`
-                            : "未啟動"}
-                        </span>
-                      </div>
-                      {engineStatus?.ytdlpPath && (
-                        <div className="code-pill" title={engineStatus.ytdlpPath}>
-                          {engineStatus.ytdlpPath}
-                        </div>
-                      )}
-                      <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
-                        採用 <strong>GNU General Public License v3.0 (GPL-3.0)</strong> 開源授權發佈。
-                      </p>
-                      <div className="code-pill">
-                        https://github.com/hankyleisplay/AetherMusic.git
-                      </div>
-                    </div>
+                    </section>
                   </div>
                 )}
               </div>
             </main>
 
-            {/* Right Persistent Panel */}
+            {/* Right Persistent Panel (Queue + Song Info ONLY — Lyrics Deduplicated) */}
             {sidePanelOpen && (
               <aside className="side-panel">
                 <div className="side-panel-tabs">
@@ -4881,13 +5966,6 @@ export default function App() {
                     onClick={() => setSideTab("queue")}
                   >
                     佇列 ({queue.length})
-                  </button>
-                  <button
-                    type="button"
-                    className={`side-tab-btn ${sideTab === "lyrics" ? "active" : ""}`}
-                    onClick={() => setSideTab("lyrics")}
-                  >
-                    歌詞
                   </button>
                   <button
                     type="button"
@@ -4907,7 +5985,7 @@ export default function App() {
                             <Sparkles size={13} style={{ color: "var(--accent-secondary)" }} />
                             <span>自動推薦接續播放</span>
                           </div>
-                          <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
+                          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
                             佇列播完時由 YTMAPI 自動載入
                           </div>
                         </div>
@@ -4963,7 +6041,7 @@ export default function App() {
                                 <div className="truncate" style={{ fontSize: 12.5, fontWeight: 600 }}>
                                   {track.title}
                                 </div>
-                                <div className="truncate" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                                <div className="truncate" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                                   {track.artist}
                                 </div>
                                 {track.isAutoRecommended && (
@@ -5007,63 +6085,12 @@ export default function App() {
                     </>
                   )}
 
-                  {sideTab === "lyrics" && (
-                    <>
-                      {!currentTrack ? (
-                        <div className="empty-state">
-                          <Mic2 size={26} />
-                          <div style={{ fontSize: 12.5 }}>播放歌曲後即可檢視即時歌詞</div>
-                        </div>
-                      ) : lyricsLoading ? (
-                        <div className="empty-state">
-                          <Loader2 size={24} className="spin" />
-                          <div style={{ fontSize: 12.5 }}>載入歌詞中...</div>
-                        </div>
-                      ) : lyrics?.hasSynced && lyrics.syncedLines.length > 0 ? (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "8px 4px" }}>
-                          {lyrics.syncedLines.map((line, i) => {
-                            const active = i === activeLyricIndex;
-                            return (
-                              <div
-                                key={`${line.timeMs}-${i}`}
-                                ref={active ? lyricsSideActiveRef : null}
-                                onClick={() => seekTo(Math.max(0, line.timeMs / 1000 - lyricsOffset))}
-                                style={{
-                                  cursor: "pointer",
-                                  padding: "6px 8px",
-                                  borderRadius: 8,
-                                  fontSize: active ? 14.5 : 13,
-                                  fontWeight: active ? 700 : 500,
-                                  color: active ? "#fff" : "rgba(255,255,255,0.48)",
-                                  background: active ? "rgba(var(--accent-rgb-1), 0.3)" : "transparent",
-                                  lineHeight: 1.5,
-                                  transition: "all 0.16s ease",
-                                }}
-                              >
-                                {line.text}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : lyrics?.plainText ? (
-                        <pre className="plain-lyrics-text" style={{ fontSize: 13, lineHeight: 1.75 }}>
-                          {lyrics.plainText}
-                        </pre>
-                      ) : (
-                        <div className="empty-state">
-                          <Mic2 size={26} />
-                          <div style={{ fontSize: 12.5 }}>暫無可用歌詞</div>
-                        </div>
-                      )}
-                    </>
-                  )}
-
                   {sideTab === "info" && (
                     <>
                       {!currentTrack ? (
                         <div className="empty-state">
                           <Info size={26} />
-                          <div style={{ fontSize: 12.5 }}>播放歌曲後將顯示 YTMAPI 曲目詳細資訊</div>
+                          <div style={{ fontSize: 12.5 }}>播放歌曲後將顯示曲目詳細資訊與音訊規格</div>
                         </div>
                       ) : (
                         <>
@@ -5107,7 +6134,7 @@ export default function App() {
                               <span className="info-k">音訊規格</span>
                               <span className="info-v">
                                 {streamInfo
-                                  ? `${streamInfo.acodec} · ${streamInfo.abr} · ${streamInfo.sampleRate}`
+                                  ? `${streamInfo.acodec.toUpperCase()} · ${streamInfo.abr} · ${streamInfo.sampleRate}`
                                   : "解析中"}
                               </span>
                             </div>
@@ -5149,7 +6176,7 @@ export default function App() {
                                     </div>
                                     <div
                                       className="truncate"
-                                      style={{ fontSize: 11, color: "var(--text-secondary)" }}
+                                      style={{ fontSize: 11.5, color: "var(--text-secondary)" }}
                                     >
                                       {rel.artist}
                                     </div>
@@ -5183,7 +6210,7 @@ export default function App() {
             <div className="sleep-popover">
               <div className="playlist-popover-title" style={{ display: "flex", alignItems: "center", gap: 5 }}>
                 <Clock size={12} />
-                睡眠定時器 (結束前 10 秒漸弱)
+                睡眠定時器（時間戳計時 · 結束前 10 秒漸弱）
               </div>
               {([15, 30, 45, 60] as const).map((mins) => (
                 <button
@@ -5202,7 +6229,7 @@ export default function App() {
               >
                 播完當前歌曲後停止
               </button>
-              {sleepMode !== "off" && (
+              {sleepState.mode !== "off" && (
                 <button
                   type="button"
                   className="playlist-popover-item"
@@ -5210,12 +6237,13 @@ export default function App() {
                   onClick={() => startSleepTimer("off")}
                 >
                   關閉定時器
+                  {sleepState.mode === "timer" ? `（剩餘 ${formatTime(sleepRemainingSec)}）` : "（播完本首）"}
                 </button>
               )}
             </div>
           )}
 
-          {/* Bottom Fixed Transport Bar with Mini Live Spectrum */}
+          {/* Bottom Fixed Transport Bar with Inline Lyric / Mini FFT Slot */}
           <footer className="player-bar">
             <div className="player-left">
               {currentTrack ? (
@@ -5250,12 +6278,9 @@ export default function App() {
                       {streamInfo && (
                         <span className="quality-badge">
                           {streamInfo.engineUsed === "local-file" ||
-                          streamInfo.engineUsed === "local-proxy" ||
-                          streamInfo.acodec.toLowerCase().includes("flac")
-                            ? "無損"
-                            : pureDirect
-                              ? `Direct · ${streamInfo.abr}`
-                              : streamInfo.abr}
+                          streamInfo.engineUsed === "local-proxy"
+                            ? streamInfo.acodec.toUpperCase()
+                            : `${streamInfo.acodec.toUpperCase()} · ${streamInfo.abr}`}
                         </span>
                       )}
                     </div>
@@ -5292,7 +6317,7 @@ export default function App() {
               ) : (
                 <div className="player-track-meta">
                   <div className="player-title truncate">AetherMusic v{appVersion}</div>
-                  <div className="player-artist truncate">Pure Direct 無壓縮音訊 · AI DJ Mix</div>
+                  <div className="player-artist truncate">跨平臺音樂播放器 · 雲端串流與本機音樂庫</div>
                 </div>
               )}
             </div>
@@ -5334,7 +6359,7 @@ export default function App() {
                   type="button"
                   className="ctrl-btn"
                   title="下一首"
-                  onClick={() => void handleNext(djEnabled || crossfadeSec > 0)}
+                  onClick={() => void handleNext(crossfadeSec > 0)}
                   disabled={!currentTrack}
                 >
                   <SkipForward size={18} fill="currentColor" />
@@ -5367,19 +6392,30 @@ export default function App() {
             </div>
 
             <div className="player-right">
-              <SpectrumCanvas
-                analyser={analyser}
-                isPlaying={isPlaying}
-                variant="mini"
-                mode={visualizerStyle}
-              />
+              {playerBarMode === "lyrics" && currentLyricText ? (
+                <button
+                  type="button"
+                  className="player-inline-lyric desktop-only truncate"
+                  title="點擊開啟完整同步歌詞"
+                  onClick={() => setNavTab("lyrics")}
+                >
+                  ♪ {currentLyricText}
+                </button>
+              ) : playerBarMode === "spectrum" ? (
+                <SpectrumCanvas
+                  analyser={analyser}
+                  isPlaying={isPlaying}
+                  variant="mini"
+                  mode={visualizerStyle}
+                />
+              ) : null}
               <button
                 type="button"
-                className={`ctrl-btn ${sleepMode !== "off" ? "active" : ""}`}
+                className={`ctrl-btn ${sleepState.mode !== "off" ? "active" : ""}`}
                 title={
-                  sleepMode === "timer"
+                  sleepState.mode === "timer"
                     ? `睡眠定時剩餘 ${formatTime(sleepRemainingSec)}`
-                    : sleepMode === "track"
+                    : sleepState.mode === "track"
                       ? "播完本首停止"
                       : "睡眠定時器"
                 }
@@ -5389,11 +6425,11 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className={`ctrl-btn desktop-only ${navTab === "dj" ? "active" : ""}`}
-                title="AI DJ Mix 混音台"
-                onClick={() => setNavTab(navTab === "dj" ? "home" : "dj")}
+                className={`ctrl-btn desktop-only ${navTab === "eq" ? "active" : ""}`}
+                title="音效控制（10 段 EQ / AutoEq / ReplayGain）"
+                onClick={() => setNavTab(navTab === "eq" ? "home" : "eq")}
               >
-                <Radio size={16} />
+                <Sliders size={16} />
               </button>
               <button
                 type="button"
@@ -5467,11 +6503,11 @@ export default function App() {
             </button>
             <button
               type="button"
-              className={`mobile-nav-btn ${navTab === "dj" ? "active" : ""}`}
-              onClick={() => setNavTab("dj")}
+              className={`mobile-nav-btn ${navTab === "eq" ? "active" : ""}`}
+              onClick={() => setNavTab("eq")}
             >
-              <Radio size={18} />
-              <span>DJ Mix</span>
+              <Sliders size={18} />
+              <span>音效</span>
             </button>
             <button
               type="button"
