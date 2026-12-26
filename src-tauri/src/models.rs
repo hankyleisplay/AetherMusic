@@ -19,6 +19,12 @@ pub struct Track {
     pub is_auto_recommended: bool,
     #[serde(default)]
     pub local_file_path: Option<String>,
+    #[serde(default)]
+    pub replay_gain_db: Option<f64>,
+    #[serde(default)]
+    pub track_number: Option<u32>,
+    #[serde(default)]
+    pub year: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +74,8 @@ pub struct StreamInfo {
     pub bit_depth: String,
     pub quality_label: String,
     pub engine_used: String,
+    #[serde(default)]
+    pub loudness_db: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +191,44 @@ fn default_eq_bands() -> Vec<f64> {
     vec![0.0; 10]
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_filter_type() -> String {
+    "PK".to_string()
+}
+
+fn default_q() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricEqBand {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_filter_type")]
+    pub filter_type: String,
+    pub freq: f64,
+    pub gain: f64,
+    #[serde(default = "default_q")]
+    pub q: f64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParametricEqSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub profile_name: String,
+    #[serde(default)]
+    pub preamp_db: f64,
+    #[serde(default)]
+    pub bands: Vec<ParametricEqBand>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EqSettings {
@@ -194,6 +240,8 @@ pub struct EqSettings {
     pub bands: Vec<f64>,
     #[serde(default = "default_eq_bands")]
     pub custom_bands: Vec<f64>,
+    #[serde(default)]
+    pub parametric: ParametricEqSettings,
 }
 
 impl Default for EqSettings {
@@ -205,8 +253,17 @@ impl Default for EqSettings {
             preset: "flat".to_string(),
             bands: vec![0.0; 10],
             custom_bands: vec![0.0; 10],
+            parametric: ParametricEqSettings::default(),
         }
     }
+}
+
+fn default_replay_gain_mode() -> String {
+    "off".to_string()
+}
+
+fn default_player_bar_mode() -> String {
+    "lyrics".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,8 +276,6 @@ pub struct PersistedSettings {
     pub audio_quality: String,
     pub glass_mode: String,
     pub crossfade_sec: u64,
-    pub dj_voice_enabled: bool,
-    pub dj_vibe: String,
     pub eq: EqSettings,
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
@@ -228,6 +283,26 @@ pub struct PersistedSettings {
     pub loudness_norm: bool,
     #[serde(default = "default_visualizer_style")]
     pub visualizer_style: String,
+    #[serde(default = "default_replay_gain_mode")]
+    pub replay_gain_mode: String,
+    #[serde(default)]
+    pub replay_gain_preamp_db: f64,
+    #[serde(default = "default_player_bar_mode")]
+    pub player_bar_mode: String,
+    #[serde(default)]
+    pub discord_rpc_enabled: bool,
+    #[serde(default)]
+    pub discord_client_id: String,
+    #[serde(default)]
+    pub lastfm_enabled: bool,
+    #[serde(default)]
+    pub lastfm_api_key: String,
+    #[serde(default)]
+    pub lastfm_api_secret: String,
+    #[serde(default)]
+    pub lastfm_session_key: String,
+    #[serde(default)]
+    pub lastfm_username: String,
 }
 
 fn default_close_to_tray() -> bool {
@@ -248,12 +323,20 @@ impl Default for PersistedSettings {
             audio_quality: "lossless".to_string(),
             glass_mode: "acrylic".to_string(),
             crossfade_sec: 5,
-            dj_voice_enabled: true,
-            dj_vibe: "club".to_string(),
             eq: EqSettings::default(),
             close_to_tray: true,
             loudness_norm: false,
             visualizer_style: "bars".to_string(),
+            replay_gain_mode: default_replay_gain_mode(),
+            replay_gain_preamp_db: 0.0,
+            player_bar_mode: default_player_bar_mode(),
+            discord_rpc_enabled: false,
+            discord_client_id: String::new(),
+            lastfm_enabled: false,
+            lastfm_api_key: String::new(),
+            lastfm_api_secret: String::new(),
+            lastfm_session_key: String::new(),
+            lastfm_username: String::new(),
         }
     }
 }
@@ -325,6 +408,10 @@ pub struct CachedStream {
     pub quality_label: String,
     pub engine_used: String,
     pub fetched_at: Instant,
+    pub request_user_agent: Option<String>,
+    pub close_connection: bool,
+    pub client_name: String,
+    pub loudness_db: Option<f64>,
 }
 
 #[derive(Debug, Clone)]

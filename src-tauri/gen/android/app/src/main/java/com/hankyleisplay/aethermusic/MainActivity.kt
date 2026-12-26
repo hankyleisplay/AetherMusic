@@ -8,7 +8,9 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.webkit.JavascriptInterface
+import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
@@ -33,6 +35,10 @@ class MainActivity : TauriActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+
+        if (BuildConfig.DEBUG) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
 
         requestNotificationPermissionIfNeeded()
 
@@ -75,6 +81,7 @@ class MainActivity : TauriActivity() {
         webView.setBackgroundColor(Color.parseColor("#07090F"))
         webView.settings.mediaPlaybackRequiresUserGesture = false
         webView.settings.domStorageEnabled = true
+        webView.settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         webView.addJavascriptInterface(AndroidMediaJsBridge(), "AetherAndroidMedia")
 
         MediaPlaybackService.actionDispatcher = { action, value ->
@@ -84,6 +91,16 @@ class MainActivity : TauriActivity() {
         // Push safe-area CSS vars after initial WebView document load
         webView.postDelayed({ injectSafeAreaCssVars() }, 250L)
         webView.postDelayed({ injectSafeAreaCssVars() }, 1200L)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (MediaPlaybackService.isCurrentlyPlaying) {
+            // WryActivity.onPause() calls webView.onPause(), which suspends WebView media/AudioContext.
+            tauriWebView?.onResume()
+            tauriWebView?.resumeTimers()
+            Log.d("AetherMusic", "onPause: kept WebView active for background playback")
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -184,6 +201,16 @@ class MainActivity : TauriActivity() {
         @JavascriptInterface
         fun stopMedia() {
             MediaPlaybackService.stopPlayback(applicationContext)
+        }
+
+        @JavascriptInterface
+        fun logDiagnostic(level: String, message: String) {
+            when (level.lowercase()) {
+                "error" -> Log.e("AetherMusic", message)
+                "warn" -> Log.w("AetherMusic", message)
+                "info" -> Log.i("AetherMusic", message)
+                else -> Log.d("AetherMusic", message)
+            }
         }
 
         @JavascriptInterface

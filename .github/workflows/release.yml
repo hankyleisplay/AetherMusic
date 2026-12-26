@@ -20,7 +20,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Setup Rust toolchain
@@ -33,6 +33,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Run frontend unit tests
+        run: npm test
 
       - name: Build frontend
         run: npm run build
@@ -53,7 +56,7 @@ jobs:
           if-no-files-found: warn
 
   build-macos:
-    name: Build macOS (Universal)
+    name: Build macOS (Universal, Community Experimental)
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -62,7 +65,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Setup Rust toolchain (Universal macOS targets)
@@ -113,7 +116,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Setup Rust toolchain
@@ -126,6 +129,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Run frontend unit tests
+        run: npm test
 
       - name: Build Tauri Linux packages (.deb & .AppImage)
         run: npx tauri build --bundles deb,appimage --ci
@@ -140,11 +146,30 @@ jobs:
           if-no-files-found: warn
 
   build-android:
-    name: Build Android (arm64 Signed APK)
+    name: Build Android (arm64 Official Signed APK)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify all 4 official Android signing secrets are configured
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          MISSING=()
+          [ -z "$ANDROID_KEYSTORE_BASE64" ] && MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "$ANDROID_KEYSTORE_PASSWORD" ] && MISSING+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "$ANDROID_KEY_ALIAS" ] && MISSING+=("ANDROID_KEY_ALIAS")
+          [ -z "$ANDROID_KEY_PASSWORD" ] && MISSING+=("ANDROID_KEY_PASSWORD")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Missing required Android release signing secrets: ${MISSING[*]}. Aborting release build — refusing to publish unsigned or debug-signed APK."
+            exit 1
+          fi
+          echo "All 4 official Android release signing secrets are present."
 
       - name: Setup Java 21
         uses: actions/setup-java@v5
@@ -172,7 +197,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Setup Rust toolchain with Android target
@@ -193,10 +218,6 @@ jobs:
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "::error::Missing ANDROID_KEYSTORE_BASE64 secret. Refusing to build release APK without the official signing key."
-            exit 1
-          fi
           KEYSTORE="$RUNNER_TEMP/aethermusic-release.keystore"
           echo "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE"
           chmod 600 "$KEYSTORE"
@@ -209,12 +230,9 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          export ANDROID_KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD:-aethermusic2026}"
-          export ANDROID_KEY_ALIAS="${ANDROID_KEY_ALIAS:-aethermusic}"
-          export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
           npx tauri android build --apk --target aarch64 --ci
 
-      - name: Verify Android APK signature (v1/v2/v3)
+      - name: Verify Android APK official release signature (v1/v2/v3)
         shell: bash
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -229,18 +247,15 @@ jobs:
               exit 1
             fi
             OUT_DIR="$(dirname "$UNSIGNED_APK")"
-            KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-aethermusic2026}"
-            KEY_ALIAS="${ANDROID_KEY_ALIAS:-aethermusic}"
-            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
             "$ANDROID_HOME/build-tools/36.0.0/zipalign" -v -p 4 "$UNSIGNED_APK" "$RUNNER_TEMP/aligned.apk"
             "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
               --v1-signing-enabled true \
               --v2-signing-enabled true \
               --v3-signing-enabled true \
               --ks "$ANDROID_KEYSTORE_PATH" \
-              --ks-key-alias "$KEY_ALIAS" \
-              --ks-pass "pass:$KS_PASS" \
-              --key-pass "pass:$KEY_PASS" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "pass:$ANDROID_KEY_PASSWORD" \
               --out "$OUT_DIR/AetherMusic-arm64-signed.apk" \
               "$RUNNER_TEMP/aligned.apk"
             rm -f "$UNSIGNED_APK"
@@ -250,9 +265,14 @@ jobs:
             rm -f "$SIGNED_APK"
           fi
           FINAL_APK="$OUT_DIR/AetherMusic-arm64-signed.apk"
-          echo "Verifying signed APK certificate and alignment..."
+          echo "Verifying signed APK alignment and official certificate..."
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -v 4 "$FINAL_APK" | tail -n 5
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$FINAL_APK"
+          CERT_INFO="$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$FINAL_APK")"
+          echo "$CERT_INFO"
+          if echo "$CERT_INFO" | grep -qiE "CN=Android Debug|AetherMusic-CI"; then
+            echo "::error::Detected debug or ephemeral CI signing certificate on release APK! Aborting release."
+            exit 1
+          fi
 
       - name: Cleanup keystore from runner temp
         if: always()
@@ -269,8 +289,8 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [build-windows, build-macos, build-linux, build-android]
-    # macOS hosted runner 容量不穩（曾發生 job 未取得 runner 被 Cancelled），
-    # 因此只要 Windows / Linux / Android 成功就發布，macOS 失敗不擋其他平台；
+    # macOS 為社群實驗版且 hosted runner 容量不穩，
+    # 因此只要主力平台 Windows / Linux / Android 成功就發布，macOS 失敗不擋其他平台；
     # macOS 本次是否包含會寫進 Release notes 的建置狀態表。
     if: >-
       ${{ always() && startsWith(github.ref, 'refs/tags/v')
@@ -283,6 +303,25 @@ jobs:
     steps:
       - name: Checkout repository (for release notes)
         uses: actions/checkout@v4
+
+      - name: Validate Traditional Chinese release notes (fail-fast)
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          NOTES_SRC="docs/releases/${TAG}.md"
+          if [ ! -f "$NOTES_SRC" ] || [ ! -s "$NOTES_SRC" ]; then
+            echo "::error::Release notes file ${NOTES_SRC} is missing or empty. Refusing to publish Release without complete Traditional Chinese notes."
+            exit 1
+          fi
+          REQUIRED_SECTIONS=("本版重點" "新增功能" "修復問題" "移除與變更" "下載說明" "已知問題")
+          for sec in "${REQUIRED_SECTIONS[@]}"; do
+            if ! grep -q "$sec" "$NOTES_SRC"; then
+              echo "::error::${NOTES_SRC} is missing required section: ${sec}"
+              exit 1
+            fi
+          done
+          echo "Release notes validated successfully: ${NOTES_SRC}"
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -315,25 +354,20 @@ jobs:
           ANDROID_RESULT: ${{ needs.build-android.result }}
         run: |
           NOTES_SRC="docs/releases/${TAG}.md"
-          if [ -f "$NOTES_SRC" ]; then
-            cp "$NOTES_SRC" release-notes.md
-          else
-            echo "::warning::${NOTES_SRC} not found; falling back to a minimal notes file."
-            printf '# AetherMusic %s\n\n詳見 CHANGELOG.md。\n' "$TAG" > release-notes.md
-          fi
+          cp "$NOTES_SRC" release-notes.md
           {
             echo ""
             echo "## 本次建置狀態"
             echo ""
-            echo "| 平台 | 結果 |"
-            echo "|---|---|"
-            echo "| Windows (x64) | ${WINDOWS_RESULT} |"
-            echo "| macOS (Universal) | ${MACOS_RESULT} |"
-            echo "| Linux (x86_64) | ${LINUX_RESULT} |"
-            echo "| Android (arm64 簽章 APK) | ${ANDROID_RESULT} |"
+            echo "| 平台 | 支援層級 | 建置結果 |"
+            echo "|---|---|---|"
+            echo "| Windows (x64) | 主力平台 | ${WINDOWS_RESULT} |"
+            echo "| Linux (x86_64) | 主力平台 | ${LINUX_RESULT} |"
+            echo "| Android (arm64 正式簽章 APK) | 主力平台 | ${ANDROID_RESULT} |"
+            echo "| macOS (Universal) | 社群實驗版（無實機測試） | ${MACOS_RESULT} |"
             if [ "$MACOS_RESULT" != "success" ]; then
               echo ""
-              echo "> ⚠️ 本次 macOS 建置未成功（常見原因是 GitHub macOS runner 容量不足），macOS 安裝檔未包含在本 Release；其他平台不受影響。"
+              echo "> ⚠️ 本次 macOS 社群實驗版建置未成功（常見原因為 GitHub macOS runner 容量不足），本 Release 不含 macOS `.dmg` 安裝檔；Windows / Linux / Android 主力平台均不受影響。"
             fi
           } >> release-notes.md
           cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
