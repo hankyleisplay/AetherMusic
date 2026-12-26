@@ -269,11 +269,21 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [build-windows, build-macos, build-linux, build-android]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # macOS hosted runner 容量不穩（曾發生 job 未取得 runner 被 Cancelled），
+    # 因此只要 Windows / Linux / Android 成功就發布，macOS 失敗不擋其他平台；
+    # macOS 本次是否包含會寫進 Release notes 的建置狀態表。
+    if: >-
+      ${{ always() && startsWith(github.ref, 'refs/tags/v')
+      && needs.build-windows.result == 'success'
+      && needs.build-linux.result == 'success'
+      && needs.build-android.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (for release notes)
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -295,6 +305,39 @@ jobs:
           ls -lh release-upload/
           (cd release-upload && sha256sum * > SHA256SUMS.txt)
 
+      - name: Prepare release notes
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          WINDOWS_RESULT: ${{ needs.build-windows.result }}
+          MACOS_RESULT: ${{ needs.build-macos.result }}
+          LINUX_RESULT: ${{ needs.build-linux.result }}
+          ANDROID_RESULT: ${{ needs.build-android.result }}
+        run: |
+          NOTES_SRC="docs/releases/${TAG}.md"
+          if [ -f "$NOTES_SRC" ]; then
+            cp "$NOTES_SRC" release-notes.md
+          else
+            echo "::warning::${NOTES_SRC} not found; falling back to a minimal notes file."
+            printf '# AetherMusic %s\n\n詳見 CHANGELOG.md。\n' "$TAG" > release-notes.md
+          fi
+          {
+            echo ""
+            echo "## 本次建置狀態"
+            echo ""
+            echo "| 平台 | 結果 |"
+            echo "|---|---|"
+            echo "| Windows (x64) | ${WINDOWS_RESULT} |"
+            echo "| macOS (Universal) | ${MACOS_RESULT} |"
+            echo "| Linux (x86_64) | ${LINUX_RESULT} |"
+            echo "| Android (arm64 簽章 APK) | ${ANDROID_RESULT} |"
+            if [ "$MACOS_RESULT" != "success" ]; then
+              echo ""
+              echo "> ⚠️ 本次 macOS 建置未成功（常見原因是 GitHub macOS runner 容量不足），macOS 安裝檔未包含在本 Release；其他平台不受影響。"
+            fi
+          } >> release-notes.md
+          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -303,10 +346,11 @@ jobs:
         run: |
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" release-upload/* --repo "$GH_REPO" --clobber
+            gh release edit "$TAG" --repo "$GH_REPO" --notes-file release-notes.md
           else
             gh release create "$TAG" release-upload/* \
               --repo "$GH_REPO" \
               --target "${{ github.sha }}" \
               --title "AetherMusic $TAG" \
-              --generate-notes
+              --notes-file release-notes.md
           fi
