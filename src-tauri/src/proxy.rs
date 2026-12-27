@@ -7,6 +7,79 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+/// Upstream segment size for chunked Range fetching. googlevideo throttles /
+/// stalls a single open-ended long connection after the initial burst, which
+/// surfaced on Android as "a little sound, then silence". Fetching bounded
+/// ~1 MiB segments sequentially keeps each upstream request short-lived.
+const UPSTREAM_CHUNK_BYTES: u64 = 1024 * 1024;
+const SEGMENT_MAX_ATTEMPTS: u32 = 3;
+
+/// Parse a client `Range: bytes=start-end` / `bytes=start-` header.
+/// Returns (start, Option<end>). Suffix ranges (`bytes=-N`) and malformed
+/// headers return None so the caller can fall back to pass-through.
+fn parse_client_range(header: Option<&str>) -> Option<(u64, Option<u64>)> {
+    let spec = header?.trim().strip_prefix("bytes=")?;
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end_s = end_s.trim();
+    if end_s.is_empty() {
+        Some((start, None))
+    } else {
+        let end: u64 = end_s.parse().ok()?;
+        if end < start {
+            return None;
+        }
+        Some((start, Some(end)))
+    }
+}
+
+/// Parse `Content-Range: bytes start-end/total` -> (start, end, total).
+fn parse_content_range(header: Option<&str>) -> Option<(u64, u64, u64)> {
+    let spec = header?.trim().strip_prefix("bytes ")?;
+    let (range_s, total_s) = spec.split_once('/')?;
+    let (start_s, end_s) = range_s.split_once('-')?;
+    Some((
+        start_s.trim().parse().ok()?,
+        end_s.trim().parse().ok()?,
+        total_s.trim().parse().ok()?,
+    ))
+}
+
+enum PumpOutcome {
+    /// Wrote this many bytes (may be less than expected if upstream ended early).
+    Wrote(u64),
+    /// Client disconnected (seek / skip / stop): stop serving quietly.
+    ClientGone,
+    /// Upstream stream errored after writing this many bytes.
+    UpstreamError(u64),
+}
+
+/// Stream a response body to the client socket, counting bytes written.
+/// Never writes more than `expected` bytes.
+async fn pump_body(resp: reqwest::Response, socket: &mut TcpStream, expected: u64) -> PumpOutcome {
+    let mut written: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while written < expected {
+        match stream.next().await {
+            Some(Ok(bytes)) => {
+                let remaining = expected - written;
+                let slice = if (bytes.len() as u64) > remaining {
+                    &bytes[..remaining as usize]
+                } else {
+                    &bytes[..]
+                };
+                if socket.write_all(slice).await.is_err() {
+                    return PumpOutcome::ClientGone;
+                }
+                written += slice.len() as u64;
+            }
+            Some(Err(_)) => return PumpOutcome::UpstreamError(written),
+            None => break,
+        }
+    }
+    PumpOutcome::Wrote(written)
+}
+
 pub async fn start_proxy_server(state: AppState) -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -236,12 +309,31 @@ async fn handle_connection(
         }
     };
 
+    // Chunked Range fetching: never forward the client's open-ended range
+    // as one long upstream connection. Suffix/malformed ranges keep the old
+    // pass-through behaviour.
+    let parsed_range = parse_client_range(range_header.as_deref());
+    let chunked = parsed_range.is_some() || range_header.is_none();
+    let (req_start, req_end) = parsed_range.unwrap_or((0, None));
+    let first_chunk_end = req_start
+        .saturating_add(UPSTREAM_CHUNK_BYTES - 1)
+        .min(req_end.unwrap_or(u64::MAX));
+    let first_range = if chunked {
+        if method == "HEAD" {
+            format!("bytes={req_start}-{req_start}")
+        } else {
+            format!("bytes={req_start}-{first_chunk_end}")
+        }
+    } else {
+        range_header.clone().unwrap_or_default()
+    };
+
     let mut excluded_clients: Vec<String> = Vec::new();
     let mut upstream_resp = send_upstream(
         &client,
         &method,
         &cached.direct_url,
-        range_header.as_deref(),
+        Some(first_range.as_str()),
         cached.request_user_agent.as_deref(),
         cached.close_connection,
     )
@@ -282,7 +374,7 @@ async fn handle_connection(
                     &client,
                     &method,
                     &cached.direct_url,
-                    range_header.as_deref(),
+                    Some(first_range.as_str()),
                     cached.request_user_agent.as_deref(),
                     cached.close_connection,
                 )
@@ -329,52 +421,223 @@ async fn handle_connection(
         .and_then(|v| v.to_str().ok())
         .unwrap_or(&cached.mime_type)
         .to_string();
-    let content_length = resp_headers
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let content_range = resp_headers
+    let upstream_content_range = resp_headers
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let upstream_content_length: Option<u64> = resp_headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok());
 
+    // Pass-through fallback (suffix/malformed range, or upstream ignored our
+    // Range and returned 200 for a from-zero request): stream as before.
+    let total_len: Option<u64> =
+        parse_content_range(upstream_content_range.as_deref()).map(|(_, _, total)| total);
+    if !chunked || (status.as_u16() == 200 && req_start == 0) || status.as_u16() == 416 {
+        let mut header_buf = format!(
+            "HTTP/1.1 {status_line}\r\n\
+             Content-Type: {content_type}\r\n\
+             Accept-Ranges: bytes\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Range, Content-Type\r\n\
+             Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n\
+             Cache-Control: no-cache\r\n"
+        );
+        if let Some(len) = upstream_content_length {
+            header_buf.push_str(&format!("Content-Length: {len}\r\n"));
+        }
+        if let Some(cr) = &upstream_content_range {
+            header_buf.push_str(&format!("Content-Range: {cr}\r\n"));
+        }
+        header_buf.push_str("Connection: close\r\n\r\n");
+        if socket.write_all(header_buf.as_bytes()).await.is_err() {
+            return Ok(());
+        }
+        if method == "HEAD" {
+            let _ = socket.flush().await;
+            return Ok(());
+        }
+        let expected = upstream_content_length.unwrap_or(u64::MAX);
+        let _ = pump_body(resp, &mut socket, expected).await;
+        let _ = socket.flush().await;
+        return Ok(());
+    }
+
+    if status.as_u16() == 200 && req_start > 0 {
+        // Upstream ignored Range for a seek request: cannot honour offsets.
+        let msg = "Upstream ignored Range request".to_string();
+        eprintln!("[AudioProxy] video={video_id} {msg}");
+        let _ = write_simple_response(&mut socket, "502 Bad Gateway", "text/plain", msg.as_bytes()).await;
+        return Ok(());
+    }
+
+    let Some(total_len) = total_len else {
+        let msg = "Upstream 206 without Content-Range total".to_string();
+        eprintln!("[AudioProxy] video={video_id} {msg}");
+        let _ = write_simple_response(&mut socket, "502 Bad Gateway", "text/plain", msg.as_bytes()).await;
+        return Ok(());
+    };
+
+    if req_start >= total_len {
+        let headers = format!(
+            "HTTP/1.1 416 Range Not Satisfiable\r\n\
+             Content-Range: bytes */{total_len}\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let _ = socket.write_all(headers.as_bytes()).await;
+        let _ = socket.flush().await;
+        return Ok(());
+    }
+
+    let client_end = req_end
+        .unwrap_or(total_len - 1)
+        .min(total_len - 1);
+    let client_len = client_end - req_start + 1;
+    let is_range_request = range_header.is_some();
     let mut header_buf = format!(
-        "HTTP/1.1 {status_line}\r\n\
+        "HTTP/1.1 {}\r\n\
          Content-Type: {content_type}\r\n\
          Accept-Ranges: bytes\r\n\
+         Content-Length: {client_len}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
          Access-Control-Allow-Headers: Range, Content-Type\r\n\
          Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n\
-         Cache-Control: no-cache\r\n"
+         Cache-Control: no-cache\r\n",
+        if is_range_request {
+            "206 Partial Content"
+        } else {
+            "200 OK"
+        }
     );
-    if let Some(len) = content_length {
-        header_buf.push_str(&format!("Content-Length: {len}\r\n"));
-    }
-    if let Some(cr) = content_range {
-        header_buf.push_str(&format!("Content-Range: {cr}\r\n"));
+    if is_range_request {
+        header_buf.push_str(&format!(
+            "Content-Range: bytes {req_start}-{client_end}/{total_len}\r\n"
+        ));
     }
     header_buf.push_str("Connection: close\r\n\r\n");
-
     if socket.write_all(header_buf.as_bytes()).await.is_err() {
         return Ok(());
     }
-
     if method == "HEAD" {
         let _ = socket.flush().await;
         return Ok(());
     }
 
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        match chunk_res {
-            Ok(bytes) => {
-                if socket.write_all(&bytes).await.is_err() {
-                    // Client closed connection (e.g. seek or skip track)
-                    break;
+    // Stream segment by segment. `pos` is the next byte offset owed to the
+    // client; a short/failed segment resumes from `pos`, never restarts.
+    let mut pos = req_start;
+    let mut pending_resp: Option<reqwest::Response> = Some(resp);
+    while pos <= client_end {
+        let seg_end = pos
+            .saturating_add(UPSTREAM_CHUNK_BYTES - 1)
+            .min(client_end);
+        let mut attempts: u32 = 0;
+        let mut segment_rounds: u32 = 0;
+        loop {
+            attempts += 1;
+            segment_rounds += 1;
+            if segment_rounds > 12 {
+                let _ = socket.flush().await;
+                return Ok(());
+            }
+            let seg_resp = match pending_resp.take() {
+                Some(r) => Ok(r),
+                None => {
+                    let range = format!("bytes={pos}-{seg_end}");
+                    send_upstream(
+                        &client,
+                        "GET",
+                        &cached.direct_url,
+                        Some(range.as_str()),
+                        cached.request_user_agent.as_deref(),
+                        cached.close_connection,
+                    )
+                    .await
+                }
+            };
+            let seg_resp = match seg_resp {
+                Ok(r) if matches!(r.status().as_u16(), 403 | 410) => {
+                    eprintln!(
+                        "[AudioProxy] video={video_id} segment {pos}-{seg_end} HTTP {}, re-extracting",
+                        r.status().as_u16()
+                    );
+                    if !cached.client_name.is_empty()
+                        && !excluded_clients.contains(&cached.client_name)
+                    {
+                        excluded_clients.push(cached.client_name.clone());
+                    }
+                    match ytdlp::extract_stream_network_excluding(
+                        &state,
+                        video_id,
+                        quality,
+                        &excluded_clients,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(fresh) => cached = fresh,
+                        Err(err) => {
+                            eprintln!("[AudioProxy] video={video_id} segment re-extract failed: {err}")
+                        }
+                    }
+                    if attempts >= SEGMENT_MAX_ATTEMPTS {
+                        let _ = socket.flush().await;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Ok(r) if r.status().as_u16() == 206 || (r.status().as_u16() == 200 && pos == 0) => r,
+                Ok(r) => {
+                    eprintln!(
+                        "[AudioProxy] video={video_id} segment {pos}-{seg_end} unexpected HTTP {}",
+                        r.status().as_u16()
+                    );
+                    if attempts >= SEGMENT_MAX_ATTEMPTS {
+                        let _ = socket.flush().await;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!("[AudioProxy] video={video_id} segment {pos}-{seg_end} error: {err}");
+                    if attempts >= SEGMENT_MAX_ATTEMPTS {
+                        let _ = socket.flush().await;
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
+
+            let expected = seg_end - pos + 1;
+            match pump_body(seg_resp, &mut socket, expected).await {
+                PumpOutcome::ClientGone => return Ok(()),
+                PumpOutcome::Wrote(n) | PumpOutcome::UpstreamError(n) => {
+                    pos += n;
+                    if n >= expected {
+                        break; // segment complete
+                    }
+                    // Short read / stall: resume the remainder of this
+                    // segment with a fresh bounded Range request.
+                    eprintln!(
+                        "[AudioProxy] video={video_id} segment short read {n}/{expected} at {pos}, resuming"
+                    );
+                    if n > 0 {
+                        attempts = 0; // progress made: fresh retry budget
+                    }
+                    if attempts >= SEGMENT_MAX_ATTEMPTS {
+                        let _ = socket.flush().await;
+                        return Ok(());
+                    }
+                    // Recompute the remaining sub-segment on next iteration:
+                    // shrink seg_end is unnecessary since pos advanced and
+                    // the next request is bytes={pos}-{seg_end}.
+                    continue;
                 }
             }
-            Err(_) => break,
         }
     }
     let _ = socket.flush().await;
@@ -501,4 +764,38 @@ async fn serve_cached_file(
         }
     }
     socket.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_client_range_open_ended() {
+        assert_eq!(parse_client_range(Some("bytes=0-")), Some((0, None)));
+        assert_eq!(parse_client_range(Some("bytes=1048576-")), Some((1048576, None)));
+    }
+
+    #[test]
+    fn parse_client_range_bounded() {
+        assert_eq!(parse_client_range(Some("bytes=100-199")), Some((100, Some(199))));
+    }
+
+    #[test]
+    fn parse_client_range_rejects_suffix_and_garbage() {
+        assert_eq!(parse_client_range(Some("bytes=-500")), None);
+        assert_eq!(parse_client_range(Some("bytes=200-100")), None);
+        assert_eq!(parse_client_range(Some("items=0-1")), None);
+        assert_eq!(parse_client_range(None), None);
+    }
+
+    #[test]
+    fn parse_content_range_total() {
+        assert_eq!(
+            parse_content_range(Some("bytes 0-1048575/5242880")),
+            Some((0, 1048575, 5242880))
+        );
+        assert_eq!(parse_content_range(Some("bytes */5242880")), None);
+        assert_eq!(parse_content_range(None), None);
+    }
 }

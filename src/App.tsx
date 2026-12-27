@@ -160,6 +160,11 @@ import {
   shouldBlockAutoContinuation,
   type SleepTimerState,
 } from "./utils/sleepTimer";
+import {
+  createStallWatchdogState,
+  evaluateStallTick,
+  type StallWatchdogState,
+} from "./utils/stallWatchdog";
 
 const STORAGE_FAVS = "aethermusic_favorites_v1";
 const STORAGE_HISTORY = "aether_history_v1";
@@ -265,10 +270,12 @@ function loadJsonStorage<T>(key: string, fallback: T): T {
 }
 
 export default function App() {
-  const [appVersion, setAppVersion] = useState<string>("2026.12.0");
+  const [appVersion, setAppVersion] = useState<string>("2026.12.1");
   const [showSplash, setShowSplash] = useState(true);
   const [navTab, setNavTab] = useState<NavTab>("home");
-  const [sidePanelOpen, setSidePanelOpen] = useState(true);
+  const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(
+    () => typeof window === "undefined" || window.innerWidth > 1024,
+  );
   const [sideTab, setSideTab] = useState<SidePanelTab>("queue");
 
   // Discovery, Search & Entity Detail
@@ -491,6 +498,8 @@ export default function App() {
 
   const playRequestIdRef = useRef<number>(0);
   const streamErrorRetryRef = useRef<number>(-1);
+  const stallWatchdogRef = useRef<StallWatchdogState>(createStallWatchdogState(-1, Date.now()));
+  const stallReloadInFlightRef = useRef<boolean>(false);
   const crossfadeTriggeredReqRef = useRef<number>(-1);
   const cacheTriggeredReqRef = useRef<number>(-1);
   const gaplessPreloadedReqRef = useRef<number>(-1);
@@ -2696,6 +2705,71 @@ export default function App() {
     ]
   );
 
+  // Stall watchdog: Android WebView can sit in waiting/stalled forever when
+  // the upstream stream stalls (no error event), leaving silent playback.
+  // Poll the active deck; on a sustained stall, reload the stream through
+  // the local proxy and seek back to the stall position. Bounded attempts
+  // with backoff (see utils/stallWatchdog); never fires under the sleep
+  // stop lock, while paused, or for local files.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const audio = getActiveAudio();
+      const track = queueRef.current[currentIndexRef.current];
+      if (!audio || !track) return;
+      const isStreamTrack =
+        !track.localFileUrl && !track.localFilePath && !track.videoId.startsWith("local-");
+      const { state, shouldReload } = evaluateStallTick(stallWatchdogRef.current, {
+        reqId: playRequestIdRef.current,
+        nowMs: Date.now(),
+        currentTimeSec: audio.currentTime || 0,
+        isPlaying: !audio.paused && !audio.ended,
+        stoppedBySleep: sleepStateRef.current.stoppedBySleep,
+        isStreamTrack,
+      });
+      stallWatchdogRef.current = state;
+      if (!shouldReload || stallReloadInFlightRef.current) return;
+
+      const reqId = playRequestIdRef.current;
+      const resumeAtSec = audio.currentTime || 0;
+      stallReloadInFlightRef.current = true;
+      setIsBuffering(true);
+      logAndroidDiagnostic(
+        "warn",
+        `Stall watchdog reload #${state.attempts} for ${track.videoId} at ${resumeAtSec.toFixed(1)}s`,
+      );
+      void getStreamUrl(track.videoId, qualityRef.current, true)
+        .then(async (freshInfo) => {
+          if (playRequestIdRef.current !== reqId) return;
+          if (sleepStateRef.current.stoppedBySleep) return;
+          setStreamInfo(freshInfo);
+          await ensureAudioGraph();
+          const el = getActiveAudio();
+          if (!el || playRequestIdRef.current !== reqId) return;
+          el.src = freshInfo.proxyUrl;
+          const seekBack = () => {
+            try {
+              if (resumeAtSec > 0) el.currentTime = resumeAtSec;
+            } catch {
+              // seek may fail before metadata; playback from start beats silence
+            }
+          };
+          el.addEventListener("loadedmetadata", seekBack, { once: true });
+          await el.play();
+          seekBack();
+          setIsPlaying(true);
+          setIsBuffering(false);
+        })
+        .catch((err) => {
+          logAndroidDiagnostic("error", `Stall watchdog reload failed (${track.videoId}): ${String(err)}`);
+          if (playRequestIdRef.current === reqId) setIsBuffering(false);
+        })
+        .finally(() => {
+          stallReloadInFlightRef.current = false;
+        });
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [ensureAudioGraph, getActiveAudio]);
+
   const handleImportLocalLossless = useCallback(
     (files: FileList | null) => {
       if (!files || files.length === 0) return;
@@ -3253,6 +3327,11 @@ export default function App() {
     onWaiting: () => {
       if (activeDeckRef.current === deck) setIsBuffering(true);
     },
+    onStalled: () => {
+      if (activeDeckRef.current !== deck) return;
+      setIsBuffering(true);
+      logAndroidDiagnostic("warn", `Audio deck ${deck} stalled (watchdog armed)`);
+    },
     onCanPlay: () => {
       if (activeDeckRef.current === deck) setIsBuffering(false);
     },
@@ -3607,7 +3686,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    className="icon-pill-btn desktop-only"
+                    className="icon-pill-btn"
                     onClick={() => setSidePanelOpen((v) => !v)}
                     title={sidePanelOpen ? "收合右側面板" : "展開右側面板"}
                   >

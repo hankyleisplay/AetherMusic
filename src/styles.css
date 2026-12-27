@@ -1951,7 +1951,7 @@ button:disabled {
   }
 }
 
-@media (max-width: 768px) {
+@media (max-width: 1024px) {
   .desktop-only {
     display: none !important;
   }
@@ -1976,10 +1976,19 @@ button:disabled {
   }
 
   .sidebar,
-  .side-panel,
   .volume-wrap,
   .visualizer-canvas.mini {
     display: none;
+  }
+
+  .side-panel {
+    position: fixed;
+    top: calc(6px + var(--safe-top));
+    right: calc(6px + var(--safe-right));
+    bottom: calc(6px + var(--safe-bottom));
+    width: min(340px, 88vw);
+    z-index: 60;
+    background: rgba(13, 17, 29, 0.98);
   }
 
   .top-header {
