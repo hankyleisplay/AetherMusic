@@ -1,5 +1,14 @@
 # AetherMusic
 
+AetherMusic is a cross-platform cloud and local music player built with Tauri v2, Rust, React and TypeScript. It offers local library scanning, synchronized lyrics, EQ, crossfade and gapless playback.
+
+[Download the latest release](https://github.com/hankyleisplay/AetherMusic/releases/latest) | [Changelog](CHANGELOG.md)
+
+Windows x64, Linux x86_64 and Android arm64 are primary targets. macOS is experimental and untested; package availability varies by release. iOS is not supported. Check the release notes and SHA256SUMS.txt before installing.
+
+Android playback changes in v2026.12.1 await real-device verification; see the release notes for details.
+
+
 跨平台雲端與本機音樂播放器，採用 **Tauri v2 + Rust + React + TypeScript** 建置。
 
 ## 平台支援狀態
